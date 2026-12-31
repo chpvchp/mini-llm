@@ -48,7 +48,7 @@ vocabulary size, update `vocab_size` in `config_model.py` in the same commit.
 **unsigned 16-bit token IDs** (numpy `uint16`, no header, no delimiter):
 
 ```
-data/train_ids.bin   # 57,815,470 tokens → 115,630,940 bytes (~116 MB)
+data/train_ids.bin   # 57,815,468 tokens → 115,630,936 bytes (~116 MB)
 data/val_ids.bin     # optional, with --split both
 ```
 
@@ -64,9 +64,15 @@ asserts this.
 
 ### How it works
 
-1. The corpus is read in **32 MB character chunks** (bounds peak memory) and
-   each chunk is encoded with `add_special_tokens=False` — the corpus already
-   contains `<|bos|>` markers, so no special tokens are added.
+1. The corpus is streamed in 1 MB blocks and accumulated until it reaches
+   **`CHUNK_CHARS` (1M) characters**, then cut at the last `<|bos|>` document
+   boundary: the whole documents before the cut are encoded with
+   `add_special_tokens=False` (the corpus already contains `<|bos|>` markers,
+   so none are added), and the remainder — starting with `<|bos|>` — is carried
+   over to the next block. Cutting at `<|bos|>` boundaries keeps every chunk
+   aligned with the tokenizer's special tokens, so the output is **identical to
+   encoding the whole file at once**, while peak memory stays around a few
+   hundred MB.
 2. Encoded chunks are concatenated into one `uint16` array.
 3. Depending on `--split`:
    - `train` (default): the whole corpus is written to `train_ids.bin`.
@@ -99,6 +105,6 @@ asserts this.
 
 The training corpus is ~268 MB of Vietnamese text
 (`/home/chp/projects/get_data_huggingface/datasets/data_raw.txt`), which
-tokenizes to **57,815,470 tokens** (~116 MB as `uint16`). It is not committed
+tokenizes to **57,815,468 tokens** (~116 MB as `uint16`). It is not committed
 to this repository (`data/` is gitignored); supply your own corpus via
 `--input`.

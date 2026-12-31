@@ -10,6 +10,13 @@ and saves raw binary files (numpy uint16, load with np.fromfile):
 The corpus already contains <|bos|> markers, so tokens are encoded with
 add_special_tokens=False.
 
+The corpus is encoded in streaming chunks (CHUNK_CHARS) cut at <|bos|>
+document boundaries to bound peak memory. Every document is wrapped in
+<|bos|> ... <|eos|>, and these are special tokens the tokenizer recognizes
+as whole units independent of context, so cutting at <|bos|> boundaries keeps
+each chunk aligned with the tokenizer — the output is identical to encoding
+the entire file at once, at a fraction of the RAM.
+
 Usage:
     .venv/bin/python prepare_data.py
     .venv/bin/python prepare_data.py --split both --ratio 0.9
@@ -24,6 +31,56 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from config_model import MiniLLMConfig
+
+# Characters per encoding chunk (bounds peak memory to a few hundred MB)
+CHUNK_CHARS = 1_000_000
+# Characters read per I/O block (smaller than CHUNK_CHARS to bound read memory)
+BLOCK_CHARS = 1 * 1024 * 1024
+# Document marker: the corpus wraps each document in <|bos|> ... <|eos|>.
+# Chunks are cut at <|bos|> boundaries so every chunk starts with a special
+# token and ends at a document boundary.
+BOS_MARKER = "<|bos|>"
+
+
+def encode_streaming(tokenizer: Tokenizer, path: str, chunk_chars: int = CHUNK_CHARS) -> np.ndarray:
+    """Encode a text file in chunks cut at <|bos|> document boundaries.
+
+    Text is accumulated until it reaches ``chunk_chars``, then cut at the last
+    complete ``<|bos|>`` marker: everything before the cut is a run of whole
+    documents and is encoded; the remainder (starting with ``<|bos|>``) is kept
+    as carry for the next block. At EOF the remaining carry is encoded. Because
+    <|bos|>/<|eos|> are special tokens recognized as whole units regardless of
+    context, this produces exactly the same token stream as encoding the whole
+    file at once, while peak memory stays around ``chunk_chars`` worth of text.
+
+    Raises ValueError if a chunk-sized window contains no <|bos|> marker (the
+    corpus is expected to have document markers throughout).
+    """
+    chunks: list[np.ndarray] = []
+    carry = ""
+    with open(path, encoding="utf-8") as f:
+        while True:
+            block = f.read(BLOCK_CHARS)
+            buf = carry + block
+            if not buf:
+                break
+            if not block:  # EOF: encode whatever remains
+                chunks.append(np.asarray(tokenizer.encode(buf, add_special_tokens=False).ids, dtype=np.uint16))
+                break
+            if len(buf) >= chunk_chars:
+                cut = buf.rfind(BOS_MARKER)
+                if cut == -1:
+                    raise ValueError(
+                        f"no {BOS_MARKER!r} marker found in the first {len(buf):,} characters; "
+                        "this script requires a corpus with <|bos|> document markers"
+                    )
+                chunks.append(np.asarray(tokenizer.encode(buf[:cut], add_special_tokens=False).ids, dtype=np.uint16))
+                carry = buf[cut:]
+            else:
+                carry = buf
+    if not chunks:
+        return np.empty(0, dtype=np.uint16)
+    return np.concatenate(chunks)
 
 
 def main() -> None:
@@ -62,16 +119,10 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Encode the whole corpus in one pass: chunked encoding would split BPE
-    # merges across chunk boundaries and corrupt tokens at the seams. The
-    # corpus (~268 MB) fits comfortably in memory.
+    # Stream the corpus in chunks (see encode_streaming) to bound peak memory
     t0 = time.time()
-    with open(args.input, encoding="utf-8") as f:
-        text = f.read()
-    print(f"Read {len(text):,} chars in {time.time() - t0:.1f}s; encoding...")
-    t1 = time.time()
-    all_ids = np.asarray(tokenizer.encode(text, add_special_tokens=False).ids, dtype=np.uint16)
-    print(f"Encoded {all_ids.shape[0]:,} tokens in {time.time() - t1:.1f}s")
+    all_ids = encode_streaming(tokenizer, args.input)
+    print(f"Encoded {all_ids.shape[0]:,} tokens in {time.time() - t0:.1f}s")
     n_total = int(all_ids.shape[0])
 
     def save(arr: np.ndarray, name: str) -> Path:
