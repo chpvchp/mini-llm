@@ -29,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 from tokenizers import Tokenizer
+from tqdm import tqdm
 
 from config_model import MiniLLMConfig
 
@@ -42,7 +43,18 @@ BLOCK_CHARS = 1 * 1024 * 1024
 BOS_MARKER = "<|bos|>"
 
 
-def encode_streaming(tokenizer: Tokenizer, path: str, chunk_chars: int = CHUNK_CHARS) -> np.ndarray:
+def count_chars(path: str) -> int:
+    """Count the characters in a text file (one read pass, no tokenizing)."""
+    n = 0
+    with open(path, encoding="utf-8") as f:
+        while block := f.read(BLOCK_CHARS):
+            n += len(block)
+    return n
+
+
+def encode_streaming(
+    tokenizer: Tokenizer, path: str, chunk_chars: int = CHUNK_CHARS, progress: bool = True
+) -> np.ndarray:
     """Encode a text file in chunks cut at <|bos|> document boundaries.
 
     Text is accumulated until it reaches ``chunk_chars``, then cut at the last
@@ -53,14 +65,22 @@ def encode_streaming(tokenizer: Tokenizer, path: str, chunk_chars: int = CHUNK_C
     context, this produces exactly the same token stream as encoding the whole
     file at once, while peak memory stays around ``chunk_chars`` worth of text.
 
+    When ``progress`` is True (the default), the file is first read once to
+    count its characters, so the tqdm bar on stderr can show the percentage
+    processed along with the rate and ETA.
+
     Raises ValueError if a chunk-sized window contains no <|bos|> marker (the
     corpus is expected to have document markers throughout).
     """
     chunks: list[np.ndarray] = []
     carry = ""
-    with open(path, encoding="utf-8") as f:
+    total = count_chars(path) if progress else None
+    with open(path, encoding="utf-8") as f, tqdm(
+        total=total, unit="chars", unit_scale=True, disable=not progress
+    ) as pbar:
         while True:
             block = f.read(BLOCK_CHARS)
+            pbar.update(len(block))
             buf = carry + block
             if not buf:
                 break
