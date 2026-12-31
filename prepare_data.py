@@ -11,10 +11,11 @@ The corpus already contains <|bos|> markers, so tokens are encoded with
 add_special_tokens=False.
 
 Encoding is parallel (--workers, default 6): the file is split into byte
-ranges that each start at a <|bos|> document boundary, every worker encodes
-its range in streaming chunks (CHUNK_CHARS) cut at <|bos|> boundaries and
-writes uint16 tokens to its own temp file, and the main process concatenates
-the parts in order. Because <|bos|>/<|eos|> are special tokens the tokenizer
+ranges (several per worker, ~8 MB each) that each start at a <|bos|>
+document boundary; workers pull ranges from the pool and encode them in
+streaming chunks (CHUNK_CHARS) cut at <|bos|> boundaries, writing uint16
+tokens to per-range temp files, and the main process concatenates the parts
+in order. Because <|bos|>/<|eos|> are special tokens the tokenizer
 recognizes as whole units independent of context, cutting at <|bos|>
 boundaries keeps every chunk aligned with the tokenizer — the output is
 identical to encoding the entire file at once, at a fraction of the RAM.
@@ -50,8 +51,13 @@ BLOCK_BYTES = 1 * 1024 * 1024
 # starts with a special token and ends at a document boundary.
 BOS_MARKER = "<|bos|>"
 BOS_BYTES = BOS_MARKER.encode("ascii")
-# Bytes scanned per step when locating the next <|bos|> for a worker boundary
-BOS_SCAN_WINDOW = 32 * 1024 * 1024
+# Bytes scanned per step when locating the next <|bos|> for a range boundary
+# (documents are a few KB, so a few MB is ample; the scan loops if needed)
+BOS_SCAN_WINDOW = 4 * 1024 * 1024
+# Target bytes per range (~8 MB encodes in ~4 s per worker, so the progress
+# bar updates smoothly even on a multi-GB corpus) and the per-worker cap
+RANGE_BYTES = 8 * 1024 * 1024
+MAX_RANGES_PER_WORKER = 40
 
 # Per-worker tokenizer, loaded once per process by _init_worker
 _tokenizer: Tokenizer | None = None
@@ -134,30 +140,30 @@ def _find_bos_at_or_after(f, offset: int, size: int) -> int | None:
     return None
 
 
-def _split_ranges(path: str, n_workers: int) -> list[tuple[int, int]]:
-    """Split the file into n_workers byte ranges, each starting at a <|bos|> boundary.
+def _split_ranges(path: str, n_ranges: int) -> list[tuple[int, int]]:
+    """Split the file into n_ranges byte ranges, each starting at a <|bos|> boundary.
 
     <|bos|> is pure ASCII, so byte offsets of its occurrences are always
-    character-aligned in the UTF-8 file. Worker 0 starts at byte 0; each later
-    worker starts at the first <|bos|> at or after its proportional target
+    character-aligned in the UTF-8 file. Range 0 starts at byte 0; each later
+    range starts at the first <|bos|> at or after its proportional target
     (and strictly after the previous boundary).
     """
     size = os.path.getsize(path)
     if size == 0:
-        return [(0, 0)] * n_workers
+        return [(0, 0)] * n_ranges
     starts = [0]
     with open(path, "rb") as f:
-        for i in range(1, n_workers):
-            target = max(i * size // n_workers, starts[-1] + 1)
+        for i in range(1, n_ranges):
+            target = max(i * size // n_ranges, starts[-1] + 1)
             pos = _find_bos_at_or_after(f, target, size)
             if pos is None:
                 raise ValueError(
                     f"no {BOS_MARKER!r} marker found at or after byte {target:,}; "
-                    f"cannot split the corpus into {n_workers} worker ranges"
+                    f"cannot split the corpus into {n_ranges} ranges"
                 )
             starts.append(pos)
     starts.append(size)
-    return [(starts[i], starts[i + 1]) for i in range(n_workers)]
+    return [(starts[i], starts[i + 1]) for i in range(n_ranges)]
 
 
 def main() -> None:
@@ -210,8 +216,14 @@ def main() -> None:
     t0 = time.time()
     tmp_dir = tempfile.mkdtemp(prefix="mini_llm_prepare_")
     try:
-        # Split the corpus into <|bos|-aligned byte ranges, one per worker
-        ranges = _split_ranges(input_path, args.workers)
+        # Split the corpus into <|bos|-aligned byte ranges; several ranges per
+        # worker keep the progress bar updating smoothly on large corpora
+        size = os.path.getsize(input_path)
+        n_ranges = min(
+            max(args.workers, size // RANGE_BYTES),
+            args.workers * MAX_RANGES_PER_WORKER,
+        )
+        ranges = _split_ranges(input_path, n_ranges)
         part_paths = [
             os.path.join(tmp_dir, f"part_{i:05d}.bin") for i in range(len(ranges))
         ]
@@ -220,7 +232,7 @@ def main() -> None:
             for (start, end), part in zip(ranges, part_paths)
         ]
 
-        # Workers encode their range in parallel; the bar tracks completed ranges
+        # Workers pull ranges from the pool; the bar tracks completed ranges
         n_total = 0
         with ProcessPoolExecutor(
             max_workers=args.workers,
@@ -228,10 +240,15 @@ def main() -> None:
             initargs=(tokenizer_path,),
         ) as pool:
             futures = [pool.submit(_encode_range, job) for job in jobs]
-            with tqdm(total=len(jobs), unit="range") as pbar:
-                for future in as_completed(futures):
-                    n_total += future.result()
-                    pbar.update(1)
+            try:
+                with tqdm(total=len(jobs), unit="range") as pbar:
+                    for future in as_completed(futures):
+                        n_total += future.result()
+                        pbar.update(1)
+            except BaseException:
+                # On error or Ctrl+C, don't wait for the remaining ranges
+                pool.shutdown(cancel_futures=True)
+                raise
         print(f"Encoded {n_total:,} tokens in {time.time() - t0:.1f}s ({args.workers} workers)")
 
         # Concatenate the parts in order, applying the --ratio split on the fly

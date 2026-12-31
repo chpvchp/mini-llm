@@ -73,11 +73,13 @@ asserts this.
 
 Encoding is parallel (`--workers`, default 6):
 
-1. The corpus is split into byte ranges that each start at a `<|bos|>`
-   document boundary (worker 0 starts at byte 0; each later worker starts at
-   the first `<|bos|>` at or after its proportional target). `<|bos|>` is pure
-   ASCII, so byte offsets are always character-aligned in the UTF-8 file.
-2. Each worker decodes its range incrementally, accumulates text until it
+1. The corpus is split into byte ranges (~8 MB each, several per worker) that
+   each start at a `<|bos|>` document boundary (range 0 starts at byte 0; each
+   later range starts at the first `<|bos|>` at or after its proportional
+   target). `<|bos|>` is pure ASCII, so byte offsets are always
+   character-aligned in the UTF-8 file. Workers pull ranges from the pool, so
+   the progress bar updates every few seconds even on a multi-GB corpus.
+2. Each range is decoded incrementally, accumulated until it reaches
    reaches **`CHUNK_CHARS` (1M) characters**, then cuts at the last `<|bos|>`
    document boundary: the whole documents before the cut are encoded with
    `add_special_tokens=False` (the corpus already contains `<|bos|>` markers,
