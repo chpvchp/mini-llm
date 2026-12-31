@@ -1,0 +1,212 @@
+# MiniLLM
+
+A compact decoder-only Transformer language model (~6.4M parameters) built from
+scratch in PyTorch, paired with a byte-level BPE tokenizer trained on a
+Vietnamese corpus (~268 MB of raw text → 57.8M tokens).
+
+The whole pipeline — tokenization, training, and sampling — lives in a handful
+of small, readable scripts with no framework dependencies beyond PyTorch.
+
+## Architecture at a glance
+
+| | |
+|---|---|
+| Parameters | 6,424,832 (6.42M) |
+| Architecture | 4 pre-norm decoder blocks |
+| `d_model` / heads / head_dim | 256 / 4 / 64 |
+| FFN hidden size (SwiGLU) | 1,408 |
+| Vocabulary (byte-level BPE) | 4,096 |
+| Context length | 1,024 tokens |
+| Positional encoding | RoPE (split-half convention) |
+| Attention | causal, `F.scaled_dot_product_attention` |
+| Weight tying | input embeddings ↔ LM head |
+
+Modern LLM conventions throughout: RMSNorm, bias-free projections, SwiGLU
+feed-forwards, and GPT-2-style scaled residual initialization. See
+[docs/architecture.md](docs/architecture.md) for a component-by-component
+walkthrough.
+
+## Repository layout
+
+```
+mini-llm/
+├── config_model.py          # MiniLLMConfig — all model hyperparameters
+├── model.py                 # MiniLLM: RMSNorm, RoPE, attention, SwiGLU, generate()
+├── prepare_data.py          # corpus text → uint16 token-ID binary
+├── train.py                 # training loop (AdamW, warmup + cosine LR, checkpoints)
+├── generate.py              # sample text from a trained checkpoint
+├── information_model.py     # parameter counts, memory footprint, weight stats
+├── tokenizer_model/
+│   ├── tokenizer.json       # the committed byte-level BPE tokenizer (vocab 4096)
+│   └── tokenizer_llm.py     # script to retrain the tokenizer from scratch
+├── docs/
+│   ├── architecture.md      # model internals
+│   ├── data.md              # tokenizer & data pipeline
+│   └── training.md          # training loop & hyperparameters
+├── requirements.txt
+├── AGENTS.md                # notes for AI coding agents working on this repo
+├── data/                    # (gitignored) train_ids.bin, val_ids.bin
+└── checkpoints/             # (gitignored) latest.pt
+```
+
+## Requirements
+
+- Python 3.13
+- A CUDA GPU is optional — everything runs fine on CPU
+
+Dependencies are pinned in `requirements.txt`:
+
+```
+torch==2.16.0
+tokenizers==0.23.3
+numpy==2.6.0
+tqdm==4.70.2
+```
+
+## Setup
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+## Quickstart
+
+All commands assume you are in the repo root and use the venv interpreter.
+
+### 1. Tokenize the corpus
+
+`prepare_data.py` encodes a raw text file with the repo's BPE tokenizer and
+writes a flat `uint16` binary (load it with `np.fromfile(path, dtype=np.uint16)`).
+Point `--input` at your corpus; the default is the original corpus location on
+the author's machine.
+
+```bash
+.venv/bin/python prepare_data.py --input /path/to/corpus.txt
+# → data/train_ids.bin
+
+# optional: also cut a sequential validation slice
+.venv/bin/python prepare_data.py --input /path/to/corpus.txt --split both --ratio 0.95
+```
+
+The script asserts that the tokenizer vocabulary matches `config_model.py`'s
+`vocab_size` (4096), so the two can never silently drift apart.
+
+### 2. Train
+
+```bash
+.venv/bin/python train.py --max-steps 5000
+```
+
+Checkpoints are written to `checkpoints/latest.pt` every `--save-every` steps
+(default 1000) and on `Ctrl-C`. Resume with `--resume`. If your GPU runs out of
+memory, pass `--device cpu` — the 6.4M-parameter model still trains at ~2
+iterations per second (~7,000 tokens/s) on CPU.
+
+### 3. Generate
+
+```bash
+.venv/bin/python generate.py --prompt "Xin chào" --max-new-tokens 120
+```
+
+## Sample output
+
+The example below comes from a short demo run — 822 steps (~3.4M tokens, ~6%
+of the corpus) on CPU. At this stage the model produces grammatically
+plausible but often nonsensical Vietnamese; quality improves substantially
+with longer training.
+
+```console
+$ .venv/bin/python generate.py --prompt "Trong năm hoạt động đầu tiên" \
+    --max-new-tokens 100 --temperature 0.8 --top-k 40 --device cpu
+Trong năm hoạt động đầu tiên là một số người trong một loại.
+Một số những người tiêu hóa và các hoạt động của mình và các trường hợp lý, phát triển khai thác các doanh nghiệp này ở các dự án này thì họ sẽ làm việc.
+Thầy chính của các công ty là các hành vi, và chúng tôi cần phải nhận được các cơ hội (HMK)
+Trao đổi của Đảng), nếu bạn có thể được các khách hàng có thể sử dụng các nước.
+Các loại vật
+```
+
+Training loss over the same run (windowed average, logged every 100 steps):
+
+| step | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 |
+|------|-----|-----|-----|-----|-----|-----|-----|-----|
+| loss | 7.54 | 6.36 | 5.93 | 5.69 | 5.55 | 5.41 | 5.33 | 5.22 |
+
+## CLI reference
+
+### `prepare_data.py`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--input` | *(author's corpus path)* | Raw UTF-8 text file to tokenize |
+| `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
+| `--out-dir` | `data` | Output directory for the `.bin` files |
+| `--split` | `train` | `train` (whole corpus) or `both` (train + val slice) |
+| `--ratio` | `0.95` | Train fraction when `--split both` |
+
+### `train.py`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--data` | `data/train_ids.bin` | Token-ID binary from `prepare_data.py` |
+| `--checkpoint` | `checkpoints/latest.pt` | Checkpoint path |
+| `--resume` | off | Continue training from `--checkpoint` |
+| `--max-steps` | `5000` | Total steps (ignored when `--epoch` is set) |
+| `--epoch` | — | Train for N epochs; derives total steps, overrides `--max-steps` |
+| `--batch-size` | `8` | Sequences per step |
+| `--block-size` | `512` | Sequence length per sample |
+| `--lr` | `3e-4` | Peak learning rate |
+| `--warmup-steps` | `100` | Linear warmup length |
+| `--weight-decay` | `0.1` | Applied to params with ≥2 dims only |
+| `--grad-clip` | `1.0` | Gradient norm clipping |
+| `--save-every` | `1000` | Checkpoint interval (steps) |
+| `--log-interval` | `50` | Loss log interval (steps) |
+| `--seed` | `1337` | Random seed |
+| `--device` | auto | e.g. `cuda` / `cpu` |
+
+### `generate.py`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--checkpoint` | `checkpoints/latest.pt` | Checkpoint to load |
+| `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
+| `--prompt` | `Xin chào` | Prompt text |
+| `--max-new-tokens` | `100` | Maximum tokens to generate |
+| `--temperature` | `1.0` | Sampling temperature (`0` = greedy) |
+| `--top-k` | — | Restrict sampling to top-k tokens |
+| `--device` | auto | e.g. `cuda` / `cpu` |
+
+### `information_model.py`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--checkpoint` | — | Inspect a checkpoint instead of a fresh model |
+| `--stats` | off | Per-tensor mean/std/min/max |
+| `--detail` | off | List every parameter tensor |
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — model internals: RMSNorm, RoPE,
+  causal attention, SwiGLU, weight tying, and the `generate()` loop
+- [docs/data.md](docs/data.md) — the byte-level BPE tokenizer, the `uint16`
+  binary format, and retraining the tokenizer
+- [docs/training.md](docs/training.md) — optimizer, LR schedule, checkpoint
+  format, and resuming
+
+## Notes & gotchas
+
+- **`vocab_size` must stay in sync with the tokenizer.** `config_model.py`
+  declares `vocab_size=4096`; `prepare_data.py` asserts the tokenizer matches,
+  but changing one without the other breaks embedding shapes.
+- **RoPE cos/sin buffers are not in checkpoints.** They are registered with
+  `persistent=False`, so they are recomputed on load and never appear in
+  `state_dict`.
+- **`generate()` has no KV cache.** It re-runs the full sequence at every step
+  — fine at this scale, but it is O(T²) per generated token.
+- **Callers shift targets themselves.** `model.forward(input_ids, targets)`
+  expects `targets` to already be the next-token sequence; it does not shift
+  internally.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
