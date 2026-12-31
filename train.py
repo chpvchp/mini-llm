@@ -22,18 +22,20 @@ from model import MiniLLM
 
 
 def save_checkpoint(model, optimizer, step, path) -> None:
-    """Save model weights, optimizer state, config, and step count to one .pt file."""
+    """Save model weights, optimizer state, config, step count, and RNG state to one .pt file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "config": asdict(model.config),
-            "step": step,
-        },
-        path,
-    )
+    state = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "config": asdict(model.config),
+        "step": step,
+        # RNG state so --resume reproduces the same batch stream
+        "rng": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["rng_cuda"] = torch.cuda.get_rng_state()
+    torch.save(state, path)
 
 
 def load_checkpoint(path, device):
@@ -97,6 +99,17 @@ def main() -> None:
     if args.resume:
         model, ckpt = load_checkpoint(args.checkpoint, device)
         start_step = ckpt["step"]
+        # Restore RNG state so the batch stream continues deterministically
+        if "rng" in ckpt:
+            torch.set_rng_state(ckpt["rng"])
+        if "rng_cuda" in ckpt and torch.cuda.is_available():
+            torch.cuda.set_rng_state(ckpt["rng_cuda"])
+        if start_step >= max_steps:
+            tqdm.write(
+                f"Checkpoint is already at step {start_step} >= max_steps {max_steps} — "
+                "nothing to train. Pass a larger --max-steps or --epoch."
+            )
+            return
     else:
         model = MiniLLM(MiniLLMConfig()).to(device)
         start_step = 0

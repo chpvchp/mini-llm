@@ -22,12 +22,8 @@ from pathlib import Path
 
 import numpy as np
 from tokenizers import Tokenizer
-from tqdm import tqdm
 
 from config_model import MiniLLMConfig
-
-# Characters per encoding chunk (bounds peak memory)
-CHUNK_CHARS = 32 * 1024 * 1024
 
 
 def main() -> None:
@@ -66,17 +62,16 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    chunks: list[np.ndarray] = []
-    pbar = tqdm(unit="tok")
+    # Encode the whole corpus in one pass: chunked encoding would split BPE
+    # merges across chunk boundaries and corrupt tokens at the seams. The
+    # corpus (~268 MB) fits comfortably in memory.
     t0 = time.time()
     with open(args.input, encoding="utf-8") as f:
-        while chunk := f.read(CHUNK_CHARS):
-            ids = tokenizer.encode(chunk, add_special_tokens=False).ids
-            chunks.append(np.asarray(ids, dtype=np.uint16))
-            pbar.update(len(ids))
-    pbar.close()
-
-    all_ids = np.concatenate(chunks)
+        text = f.read()
+    print(f"Read {len(text):,} chars in {time.time() - t0:.1f}s; encoding...")
+    t1 = time.time()
+    all_ids = np.asarray(tokenizer.encode(text, add_special_tokens=False).ids, dtype=np.uint16)
+    print(f"Encoded {all_ids.shape[0]:,} tokens in {time.time() - t1:.1f}s")
     n_total = int(all_ids.shape[0])
 
     def save(arr: np.ndarray, name: str) -> Path:

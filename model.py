@@ -23,7 +23,9 @@ class RMSNorm(nn.Module):
         x_fp32 = x.float()
         rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         normed = (x_fp32 * rms).to(x.dtype)
-        return normed * self.weight
+        # Cast back to the input dtype: self.weight is FP32, so without this
+        # the multiply would upcast BF16/FP16 activations to FP32 under autocast
+        return (normed * self.weight).to(x.dtype)
 
 
 class RotaryEmbedding(nn.Module):

@@ -35,7 +35,7 @@ def main() -> None:
 
     if args.checkpoint:
         ckpt_path = Path(args.checkpoint)
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         raw_cfg = ckpt.get("config")
         config = raw_cfg if isinstance(raw_cfg, MiniLLMConfig) else MiniLLMConfig(**raw_cfg)
         model = MiniLLM(config)
