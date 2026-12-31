@@ -273,7 +273,7 @@ class MiniLLM(nn.Module):
 
         return logits, loss
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(
         self,
         input_ids: torch.Tensor,
@@ -295,35 +295,41 @@ class MiniLLM(nn.Module):
         Returns:
             Token indices of shape (B, T + generated_len).
         """
+        was_training = self.training
         self.eval()
 
-        for _ in range(max_new_tokens):
-            # Crop context window if sequence exceeds max_seq_len
-            idx_cond = input_ids[:, -self.config.max_seq_len :]
+        try:
+            for _ in range(max_new_tokens):
+                # Crop context window if sequence exceeds max_seq_len
+                idx_cond = input_ids[:, -self.config.max_seq_len :]
 
-            # Forward pass; only keep logits of the last time step: (B, vocab_size)
-            logits, _ = self(idx_cond)
-            logits = logits[:, -1, :]
+                # Forward pass; only keep logits of the last time step: (B, vocab_size)
+                logits, _ = self(idx_cond)
+                logits = logits[:, -1, :]
 
-            if temperature == 0.0:
-                # Greedy decoding
-                next_token = torch.argmax(logits, dim=-1, keepdim=True)
-            else:
-                logits = logits / temperature
+                if temperature == 0.0:
+                    # Greedy decoding
+                    next_token = torch.argmax(logits, dim=-1, keepdim=True)
+                else:
+                    logits = logits / temperature
 
-                # Optional top-k filtering
-                if top_k is not None:
-                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                    logits[logits < v[:, [-1]]] = float("-inf")
+                    # Optional top-k filtering
+                    if top_k is not None:
+                        v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                        logits[logits < v[:, [-1]]] = float("-inf")
 
-                probs = F.softmax(logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
+                    probs = F.softmax(logits, dim=-1)
+                    next_token = torch.multinomial(probs, num_samples=1)
 
-            # Append sampled token to sequence
-            input_ids = torch.cat((input_ids, next_token), dim=1)
+                # Append sampled token to sequence
+                input_ids = torch.cat((input_ids, next_token), dim=1)
 
-            # Early stop if every sequence generated EOS
-            if eos_token_id is not None and (next_token == eos_token_id).all():
-                break
+                # Early stop if every sequence generated EOS
+                if eos_token_id is not None and (next_token == eos_token_id).all():
+                    break
+        finally:
+            # Restore the caller's mode so generate() never leaves a
+            # mid-training model stuck in eval()
+            self.train(was_training)
 
         return input_ids

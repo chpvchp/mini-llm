@@ -7,3 +7,6 @@ __pycache__/
 
 # Tokenizer retrain output (canonical tokenizer lives in tokenizer_model/)
 data/
+
+# Training checkpoints (large binaries)
+checkpoints/
