@@ -71,6 +71,8 @@ training, a single `.pt` file is written:
     "optimizer": optimizer.state_dict(),  # AdamW state, for --resume
     "config":    asdict(model.config),    # architecture is self-describing
     "step":      int,                     # steps completed
+    "rng":       torch RNG state,         # so --resume reproduces the batch stream
+    "rng_cuda":  CUDA RNG state,          # only when CUDA is available
 }
 ```
 
@@ -87,10 +89,30 @@ rebuild the exact architecture without any external arguments — this is how
 .venv/bin/python train.py --resume
 ```
 
-`--resume` loads model + optimizer state from `--checkpoint` and continues from
-the stored step count (the LR schedule picks up where it left off, since it is
-a pure function of the step index). Without `--resume`, training starts from a
-freshly initialized model.
+`--resume` loads model + optimizer + RNG state from `--checkpoint` and continues
+from the stored step count (the LR schedule picks up where it left off, since it
+is a pure function of the step index; the restored RNG state makes the batch
+stream continue exactly where a fresh run would be). Without `--resume`,
+training starts from a freshly initialized model. If the checkpoint is already
+at or beyond `max_steps`, training warns and exits without overwriting the
+checkpoint.
+
+## bf16 autocast
+
+Training runs in bf16 by default (`--dtype bf16`): the forward pass is wrapped
+in `torch.autocast(device_type, dtype=torch.bfloat16)`, so matmul-heavy compute
+runs in bf16 while the master weights stay fp32 (standard practice — avoids
+AdamW update underflow). Pass `--dtype fp32` for full-precision training.
+
+## Validation
+
+If `--val-data` (default `data/val_ids.bin`, created by `prepare_data.py
+--split both`) exists, every `--eval-every` steps (default 500) the script
+averages the loss over `--eval-batches` (default 20) random val slices under
+`torch.inference_mode()` and logs it. Validation sampling uses an independent
+RNG generator, so it never perturbs the training batch stream. The lowest val
+loss so far is checkpointed to `checkpoints/best.pt` (same format as
+`latest.pt`). If the val file does not exist, validation is skipped silently.
 
 ## Logging
 
@@ -98,6 +120,8 @@ freshly initialized model.
   throughput in tokens/second (`tok_s`).
 - Every `--log-interval` steps (default 50), a line is written:
   `step N | loss X | lr Y`.
+- Every log line is also appended to `train.log` next to the checkpoint
+  (e.g. `checkpoints/train.log`).
 - On `KeyboardInterrupt`, the checkpoint is saved before exit.
 
 ## Hyperparameter defaults
@@ -117,6 +141,10 @@ freshly initialized model.
 | `--log-interval` | `50` |
 | `--seed` | `1337` |
 | `--device` | `cuda` if available, else `cpu` |
+| `--dtype` | `bf16` |
+| `--val-data` | `data/val_ids.bin` |
+| `--eval-every` | `500` |
+| `--eval-batches` | `20` |
 
 One batch is `8 × 512 = 4,096` tokens; 5,000 steps ≈ 20.5M tokens ≈ 35% of an
 epoch over the 57.8M-token corpus.
@@ -125,8 +153,10 @@ epoch over the 57.8M-token corpus.
 
 Everything runs on CPU. On a machine where the GPU is occupied by other
 processes (or simply out of memory for your setup), pass `--device cpu` —
-the 6.4M-parameter model trains at ~2 iterations per second (~7,300 tokens/s)
-on CPU, which is enough for experimentation.
+the 4.07M-parameter model trains at ~2 iterations per second (~7,300 tokens/s)
+on CPU, which is enough for experimentation. When CUDA is selected, the script
+checks free VRAM and warns if less than ~2 GB is available (a shared GPU
+occupied by an inference server is the common case).
 
 ## Sample training log
 

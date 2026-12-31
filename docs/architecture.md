@@ -1,6 +1,6 @@
 # Architecture
 
-MiniLLM is a decoder-only, pre-norm Transformer with 6,424,832 parameters.
+MiniLLM is a decoder-only, pre-norm Transformer with 4,065,536 parameters.
 This document walks through every component in `model.py`, top to bottom.
 
 ## Overview
@@ -41,7 +41,7 @@ All hyperparameters live in `config_model.py` as a dataclass:
 | `d_model` | `256` | Embedding / residual stream width |
 | `n_layers` | `4` | Number of decoder blocks |
 | `n_heads` | `4` | Attention heads (head_dim = 256 / 4 = 64) |
-| `d_ff` | `1408` | SwiGLU hidden size (5.5 × `d_model`) |
+| `d_ff` | `640` | SwiGLU hidden size (2.5 × `d_model`) |
 | `max_seq_len` | `1024` | Maximum context length |
 | `rope_base` | `10000.0` | RoPE frequency base |
 | `norm_eps` | `1e-6` | RMSNorm epsilon |
@@ -56,8 +56,9 @@ resulting head dimension is even (required by RoPE).
 
 Root-Mean-Square Layer Normalization: normalizes by the RMS of the last
 dimension (no mean subtraction), then applies a learnable per-channel scale.
-The RMS is computed in FP32 and cast back to the input dtype, which keeps
-mixed-precision training stable.
+The RMS is computed in FP32, and the result is cast back to the input dtype
+(the scale weight is FP32, so without the final cast it would upcast
+BF16/FP16 activations), which keeps mixed-precision training stable.
 
 ### RotaryEmbedding & `apply_rope`
 
@@ -98,7 +99,7 @@ out = down_proj( silu(gate_proj(x)) * up_proj(x) )
 ```
 
 Three bias-free matrices (`d_model → d_ff`, `d_model → d_ff`, `d_ff → d_model`)
-with `d_ff = 1408`.
+with `d_ff = 640`.
 
 ### DecoderBlock
 
@@ -130,15 +131,15 @@ Measured with `information_model.py` on the default config:
 
 | Component | Params | Share |
 |---|---:|---:|
-| `tok_emb` (tied with `lm_head`) | 1,048,576 | 16.32% |
-| `layers` (4 × decoder blocks) | 5,376,000 | 83.68% |
-| `norm` (final RMSNorm) | 256 | 0.00% |
-| **Total** | **6,424,832** | 100% |
+| `tok_emb` (tied with `lm_head`) | 1,048,576 | 25.79% |
+| `layers` (4 × decoder blocks) | 3,016,704 | 74.20% |
+| `norm` (final RMSNorm) | 256 | 0.01% |
+| **Total** | **4,065,536** | 100% |
 
-Memory footprint: ~25.7 MB in FP32, ~12.9 MB in BF16/FP16.
+Memory footprint: ~16.3 MB in FP32, ~8.1 MB in BF16/FP16.
 
-Per decoder block: attention `4 × 256² = 262,144`, FFN `3 × 256 × 1408 =
-1,081,344`, two RMSNorm scales `512` → 1,344,000 per block.
+Per decoder block: attention `4 × 256² = 262,144`, FFN `3 × 256 × 640 =
+491,520`, two RMSNorm scales `512` → 754,176 per block.
 
 ## `forward()` contract
 

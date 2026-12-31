@@ -1,6 +1,6 @@
 # MiniLLM
 
-A compact decoder-only Transformer language model (~6.4M parameters) built from
+A compact decoder-only Transformer language model (~4.07M parameters) built from
 scratch in PyTorch, paired with a byte-level BPE tokenizer trained on a
 Vietnamese corpus (~268 MB of raw text → 57.8M tokens).
 
@@ -11,10 +11,10 @@ of small, readable scripts with no framework dependencies beyond PyTorch.
 
 | | |
 |---|---|
-| Parameters | 6,424,832 (6.42M) |
+| Parameters | 4,065,536 (4.07M) |
 | Architecture | 4 pre-norm decoder blocks |
 | `d_model` / heads / head_dim | 256 / 4 / 64 |
-| FFN hidden size (SwiGLU) | 1,408 |
+| FFN hidden size (SwiGLU) | 640 |
 | Vocabulary (byte-level BPE) | 4,096 |
 | Context length | 1,024 tokens |
 | Positional encoding | RoPE (split-half convention) |
@@ -99,9 +99,14 @@ The script asserts that the tokenizer vocabulary matches `config_model.py`'s
 ```
 
 Checkpoints are written to `checkpoints/latest.pt` every `--save-every` steps
-(default 1000) and on `Ctrl-C`. Resume with `--resume`. If your GPU runs out of
-memory, pass `--device cpu` — the 6.4M-parameter model still trains at ~2
-iterations per second (~7,000 tokens/s) on CPU.
+(default 1000) and on `Ctrl-C`. Resume with `--resume`. Training runs in bf16
+by default (`--dtype bf16`, autocast with fp32 master weights); pass
+`--dtype fp32` for full precision. If `data/val_ids.bin` exists (created by
+`prepare_data.py --split both`), validation loss is logged every `--eval-every`
+steps and the best model is saved to `checkpoints/best.pt`. Every log line is
+also appended to `checkpoints/train.log`. If your GPU runs out of memory, pass
+`--device cpu` — the 4.07M-parameter model still trains at ~2 iterations per
+second on CPU.
 
 ### 3. Generate
 
@@ -163,6 +168,10 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--log-interval` | `50` | Loss log interval (steps) |
 | `--seed` | `1337` | Random seed |
 | `--device` | auto | e.g. `cuda` / `cpu` |
+| `--dtype` | `bf16` | Compute dtype via autocast (`bf16` / `fp32`; weights stay fp32) |
+| `--val-data` | `data/val_ids.bin` | Validation binary; skipped if the file does not exist |
+| `--eval-every` | `500` | Run validation every N steps |
+| `--eval-batches` | `20` | Batches per validation run |
 
 ### `generate.py`
 
