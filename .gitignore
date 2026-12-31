@@ -1,0 +1,9 @@
+# Virtual environment (~5.6 GB — never commit)
+.venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Tokenizer retrain output (canonical tokenizer lives in tokenizer_model/)
+data/

@@ -1,0 +1,329 @@
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from config_model import MiniLLMConfig
+
+
+class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization (RMSNorm).
+
+    Normalizes the input tensor using its root mean square along the last
+    dimension without subtracting the mean, then applies a learnable scale.
+    """
+
+    def __init__(self, d_model: int, norm_eps: float = 1e-6):
+        super().__init__()
+        self.eps = norm_eps
+        self.weight = nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Compute RMS in FP32 for numerical stability in mixed-precision training
+        x_fp32 = x.float()
+        rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        normed = (x_fp32 * rms).to(x.dtype)
+        return normed * self.weight
+
+
+class RotaryEmbedding(nn.Module):
+    """Precomputed Rotary Position Embedding (RoPE) cache."""
+
+    def __init__(self, max_seq_len: int, head_dim: int, base: float = 10000.0):
+        super().__init__()
+        assert head_dim % 2 == 0, "head_dim must be even for RoPE"
+        self.max_seq_len = max_seq_len
+        self.head_dim = head_dim
+
+        # Inverse frequencies: (head_dim // 2,)
+        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        # Position indices: (max_seq_len,)
+        t = torch.arange(max_seq_len).float()
+        # Outer product of positions and frequencies: (max_seq_len, head_dim // 2)
+        freqs = torch.outer(t, inv_freq)
+
+        # Register buffers with shape (1, 1, max_seq_len, head_dim // 2)
+        # for broadcasting over (batch_size, n_heads, seq_len, head_dim)
+        self.register_buffer("cos_cached", freqs.cos()[None, None, :, :], persistent=False)
+        self.register_buffer("sin_cached", freqs.sin()[None, None, :, :], persistent=False)
+
+    def forward(self, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        assert seq_len <= self.max_seq_len, (
+            f"seq_len ({seq_len}) exceeds max_seq_len ({self.max_seq_len})"
+        )
+        return self.cos_cached[:, :, :seq_len, :], self.sin_cached[:, :, :seq_len, :]
+
+
+def apply_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply Rotary Position Embedding (split-half convention) to Q or K.
+
+    Args:
+        x: Input tensor of shape (B, n_heads, T, head_dim).
+        cos: Cosine frequencies of shape (1, 1, T, head_dim // 2).
+        sin: Sine frequencies of shape (1, 1, T, head_dim // 2).
+
+    Returns:
+        Rotated tensor with the same shape and dtype as x.
+    """
+    half_dim = x.shape[-1] // 2
+    x1 = x[..., :half_dim]
+    x2 = x[..., half_dim:]
+    rotated = torch.cat((-x2, x1), dim=-1)
+
+    # Match dtype to x to avoid unintended FP32 upcasting during BF16/FP16 training
+    cos = torch.cat((cos, cos), dim=-1).to(dtype=x.dtype)
+    sin = torch.cat((sin, sin), dim=-1).to(dtype=x.dtype)
+    return (x * cos) + (rotated * sin)
+
+
+class CausalSelfAttention(nn.Module):
+    """Multi-Head Causal Self-Attention with RoPE."""
+
+    def __init__(self, d_model: int, n_heads: int):
+        super().__init__()
+        assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+
+        # Bias-free linear projections following modern LLM conventions
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: Input tensor of shape (B, T, d_model).
+            cos: RoPE cosine tensor of shape (1, 1, T, head_dim // 2).
+            sin: RoPE sine tensor of shape (1, 1, T, head_dim // 2).
+
+        Returns:
+            Output tensor of shape (B, T, d_model).
+        """
+        B, T, C = x.shape
+
+        # Step 1: Project Q, K, V and split into attention heads
+        # (B, T, C) -> (B, T, n_heads, head_dim) -> (B, n_heads, T, head_dim)
+        q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+
+        # Step 2: Apply RoPE to Q and K (V remains unrotated)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        # Step 3: Scaled Dot-Product Attention with causal masking
+        # (B, n_heads, T, head_dim) -> (B, n_heads, T, head_dim)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+        # Step 4: Merge heads and project output back to d_model
+        # (B, n_heads, T, head_dim) -> (B, T, n_heads, head_dim) -> (B, T, C)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.o_proj(out)
+
+
+class SwiGLU(nn.Module):
+    """SwiGLU Feed-Forward Network."""
+
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(d_model, d_ff, bias=False)
+        self.up_proj = nn.Linear(d_model, d_ff, bias=False)
+        self.down_proj = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # (B, T, d_model) -> (B, T, d_ff) via element-wise gated activation
+        gated = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        # Project back to (B, T, d_model)
+        return self.down_proj(gated)
+
+
+class DecoderBlock(nn.Module):
+    """Pre-Norm Transformer Decoder Block for MiniLLM."""
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, norm_eps: float = 1e-6):
+        super().__init__()
+        # Sub-layer 1: Pre-Norm + Causal Self-Attention
+        self.norm1 = RMSNorm(d_model, norm_eps=norm_eps)
+        self.attn = CausalSelfAttention(d_model, n_heads)
+
+        # Sub-layer 2: Pre-Norm + SwiGLU Feed-Forward Network
+        self.norm2 = RMSNorm(d_model, norm_eps=norm_eps)
+        self.ffn = SwiGLU(d_model, d_ff)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        # Attention sub-layer with residual connection
+        x = x + self.attn(self.norm1(x), cos, sin)
+        # Feed-forward sub-layer with residual connection
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class MiniLLM(nn.Module):
+    """Decoder-only Transformer language model (MiniLLM)."""
+
+    def __init__(self, config: MiniLLMConfig):
+        super().__init__()
+        self.config = config
+        head_dim = config.d_model // config.n_heads
+
+        # Token embedding table
+        self.tok_emb = nn.Embedding(config.vocab_size, config.d_model)
+
+        # Shared RoPE frequency cache across all decoder layers
+        self.rope = RotaryEmbedding(
+            max_seq_len=config.max_seq_len,
+            head_dim=head_dim,
+            base=config.rope_base,
+        )
+
+        # Stack of Pre-Norm DecoderBlocks
+        self.layers = nn.ModuleList(
+            [
+                DecoderBlock(config.d_model, config.n_heads, config.d_ff, config.norm_eps)
+                for _ in range(config.n_layers)
+            ]
+        )
+
+        # Final RMSNorm before projecting to vocabulary logits
+        self.norm = RMSNorm(config.d_model, norm_eps=config.norm_eps)
+
+        # Language modeling head (bias-free)
+        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+
+        # Weight tying between input embeddings and output projection
+        if config.tie_weights:
+            self.lm_head.weight = self.tok_emb.weight
+
+        # Initialize all model weights
+        self.apply(self._init_weights)
+
+        # Apply scaled initialization to residual output projections (GPT-2 style)
+        # to stabilize variance as depth grows
+        residual_std = 0.02 / math.sqrt(2 * config.n_layers)
+        for name, param in self.named_parameters():
+            if name.endswith(("o_proj.weight", "down_proj.weight")):
+                nn.init.normal_(param, mean=0.0, std=residual_std)
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Forward pass of MiniLLM.
+
+        Args:
+            input_ids: Token indices of shape (B, T).
+            targets: Optional target token indices of shape (B, T) for loss computation.
+
+        Returns:
+            A tuple (logits, loss):
+                - logits: Unnormalized vocabulary scores of shape (B, T, vocab_size).
+                - loss: Scalar cross-entropy loss if targets is provided, else None.
+        """
+        B, T = input_ids.shape
+        assert T <= self.config.max_seq_len, (
+            f"Input sequence length ({T}) exceeds max_seq_len ({self.config.max_seq_len})"
+        )
+
+        # Embed token IDs: (B, T) -> (B, T, d_model)
+        x = self.tok_emb(input_ids)
+
+        # Slice RoPE frequencies for current sequence length
+        cos, sin = self.rope(T)
+
+        # Pass through all decoder blocks
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+
+        # Final normalization and projection to vocab logits
+        x = self.norm(x)
+        logits = self.lm_head(x)
+
+        # Compute cross-entropy loss if targets are supplied
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(
+                logits.view(-1, logits.size(-1)),
+                targets.view(-1),
+            )
+
+        return logits, loss
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        """Autoregressively generate new tokens given a prompt.
+
+        Args:
+            input_ids: Prompt token indices of shape (B, T).
+            max_new_tokens: Maximum number of new tokens to generate.
+            temperature: Sampling temperature (0.0 for greedy decoding).
+            top_k: If set, restrict sampling to the top-k highest-probability tokens.
+            eos_token_id: Optional token ID that stops generation when produced
+                by all sequences in the batch.
+
+        Returns:
+            Token indices of shape (B, T + generated_len).
+        """
+        self.eval()
+
+        for _ in range(max_new_tokens):
+            # Crop context window if sequence exceeds max_seq_len
+            idx_cond = input_ids[:, -self.config.max_seq_len :]
+
+            # Forward pass; only keep logits of the last time step: (B, vocab_size)
+            logits, _ = self(idx_cond)
+            logits = logits[:, -1, :]
+
+            if temperature == 0.0:
+                # Greedy decoding
+                next_token = torch.argmax(logits, dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+
+                # Optional top-k filtering
+                if top_k is not None:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < v[:, [-1]]] = float("-inf")
+
+                probs = F.softmax(logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+
+            # Append sampled token to sequence
+            input_ids = torch.cat((input_ids, next_token), dim=1)
+
+            # Early stop if every sequence generated EOS
+            if eos_token_id is not None and (next_token == eos_token_id).all():
+                break
+
+        return input_ids
