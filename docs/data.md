@@ -56,8 +56,8 @@ data/train_ids.bin   # uint16 token IDs, no header
 data/val_ids.bin     # optional, with --split both
 ```
 
-The files currently on disk were produced from the old 268 MB corpus and are
-stale — regenerate them with the commands below.
+`data/` is currently empty — the old 268 MB-corpus binaries were removed;
+regenerate them from the 2 GB corpus with the commands below.
 
 Load it with:
 

@@ -2,7 +2,7 @@
 
 A compact decoder-only Transformer language model (~4.07M parameters) built from
 scratch in PyTorch, paired with a byte-level BPE tokenizer trained on a
-Vietnamese corpus (~268 MB of raw text → 57.8M tokens).
+Vietnamese corpus (~2.15 GB of raw text → ~460M tokens).
 
 The whole pipeline — tokenization, training, and sampling — lives in a handful
 of small, readable scripts with no framework dependencies beyond PyTorch.
@@ -78,8 +78,10 @@ All commands assume you are in the repo root and use the venv interpreter.
 
 `prepare_data.py` encodes a raw text file with the repo's BPE tokenizer and
 writes a flat `uint16` binary (load it with `np.fromfile(path, dtype=np.uint16)`).
-Point `--input` at your corpus; the default is the original corpus location on
-the author's machine.
+Encoding is parallel (`--workers`, default 6): the corpus is split into
+`<|bos|>`-aligned byte ranges that worker processes encode concurrently — the
+output is identical to single-process encoding. Point `--input` at your corpus;
+the default is the 2 GB corpus on the author's machine.
 
 ```bash
 .venv/bin/python prepare_data.py --input /path/to/corpus.txt
@@ -117,9 +119,9 @@ second on CPU.
 ## Sample output
 
 The example below comes from a short demo run — 822 steps (~3.4M tokens, ~6%
-of the corpus) on CPU. At this stage the model produces grammatically
-plausible but often nonsensical Vietnamese; quality improves substantially
-with longer training.
+of the then-268 MB corpus) on CPU. At this stage the model produces
+grammatically plausible but often nonsensical Vietnamese; quality improves
+substantially with longer training.
 
 ```console
 $ .venv/bin/python generate.py --prompt "Trong năm hoạt động đầu tiên" \
@@ -143,9 +145,10 @@ Training loss over the same run (windowed average, logged every 100 steps):
 
 | Flag | Default | Description |
 |---|---|---|
-| `--input` | *(author's corpus path)* | Raw UTF-8 text file to tokenize |
+| `--input` | `/home/chp/projects/get_data_huggingface/datasets/data_raw_2gb.txt` | Raw UTF-8 text file to tokenize |
 | `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
 | `--out-dir` | `data` | Output directory for the `.bin` files |
+| `--workers` | `6` | Parallel encoding processes (`1` = sequential) |
 | `--split` | `train` | `train` (whole corpus) or `both` (train + val slice) |
 | `--ratio` | `0.95` | Train fraction when `--split both` |
 

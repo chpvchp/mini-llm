@@ -146,8 +146,8 @@ loss so far is checkpointed to `checkpoints/best.pt` (same format as
 | `--eval-every` | `500` |
 | `--eval-batches` | `20` |
 
-One batch is `8 × 512 = 4,096` tokens; 5,000 steps ≈ 20.5M tokens ≈ 35% of an
-epoch over the 57.8M-token corpus.
+One batch is `8 × 512 = 4,096` tokens; 5,000 steps ≈ 20.5M tokens — a small
+fraction (~4–5%) of an epoch over the ~460M-token corpus.
 
 ## Device notes
 
