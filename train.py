@@ -137,9 +137,9 @@ def main() -> None:
         start_step = ckpt["step"]
         # Restore RNG state so the batch stream continues deterministically
         if "rng" in ckpt:
-            torch.set_rng_state(ckpt["rng"])
+            torch.set_rng_state(ckpt["rng"].cpu())
         if "rng_cuda" in ckpt and torch.cuda.is_available():
-            torch.cuda.set_rng_state(ckpt["rng_cuda"])
+            torch.cuda.set_rng_state(ckpt["rng_cuda"].cpu())
         if start_step >= max_steps:
             log(
                 f"Checkpoint is already at step {start_step} >= max_steps {max_steps} — "
