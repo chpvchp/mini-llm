@@ -19,7 +19,11 @@ The committed tokenizer lives at `tokenizer_model/tokenizer.json` and is a
 | Special tokens | `<\|pad\|>`, `<\|unk\|>`, `<\|bos\|>`, `<\|eos\|>` |
 
 Byte-level BPE operates on raw bytes, so it can represent **any** UTF-8 text
-without unknown-token fallbacks — a good fit for a small vocabulary.
+without unknown-token fallbacks — a good fit for a small vocabulary. The
+committed vocab was retrained on the 2 GB corpus (see Corpus below) and covers
+every byte-level character that occurs there. Control characters (`\x00`–`\x1f`,
+`\x7f`) are **not** in the vocab and the corpus contains none; a corpus with
+control bytes would fail loudly at data-prep time with an unk-token error.
 
 The vocabulary size is a hard contract with the model: `config_model.py`
 declares `vocab_size=4096`, and `prepare_data.py` asserts that the tokenizer's
@@ -48,9 +52,12 @@ vocabulary size, update `vocab_size` in `config_model.py` in the same commit.
 **unsigned 16-bit token IDs** (numpy `uint16`, no header, no delimiter):
 
 ```
-data/train_ids.bin   # 57,815,468 tokens → 115,630,936 bytes (~116 MB)
+data/train_ids.bin   # uint16 token IDs, no header
 data/val_ids.bin     # optional, with --split both
 ```
+
+The files currently on disk were produced from the old 268 MB corpus and are
+stale — regenerate them with the commands below.
 
 Load it with:
 
@@ -64,24 +71,31 @@ asserts this.
 
 ### How it works
 
-1. The corpus is streamed in 1 MB blocks and accumulated until it reaches
-   **`CHUNK_CHARS` (1M) characters**, then cut at the last `<|bos|>` document
-   boundary: the whole documents before the cut are encoded with
+Encoding is parallel (`--workers`, default 6):
+
+1. The corpus is split into byte ranges that each start at a `<|bos|>`
+   document boundary (worker 0 starts at byte 0; each later worker starts at
+   the first `<|bos|>` at or after its proportional target). `<|bos|>` is pure
+   ASCII, so byte offsets are always character-aligned in the UTF-8 file.
+2. Each worker decodes its range incrementally, accumulates text until it
+   reaches **`CHUNK_CHARS` (1M) characters**, then cuts at the last `<|bos|>`
+   document boundary: the whole documents before the cut are encoded with
    `add_special_tokens=False` (the corpus already contains `<|bos|>` markers,
    so none are added), and the remainder — starting with `<|bos|>` — is carried
    over to the next block. Cutting at `<|bos|>` boundaries keeps every chunk
    aligned with the tokenizer's special tokens, so the output is **identical to
    encoding the whole file at once**, while peak memory stays around a few
-   hundred MB.
-2. Encoded chunks are concatenated into one `uint16` array.
-3. Depending on `--split`:
+   hundred MB per worker. Each worker writes its `uint16` tokens to a temp file
+   and returns the token count.
+3. The main process concatenates the parts in order, applying the `--split`
+   cut on the fly:
    - `train` (default): the whole corpus is written to `train_ids.bin`.
    - `both`: a **sequential** cut at `--ratio` (default 0.95) writes
      `train_ids.bin` + `val_ids.bin`. The split is positional, not shuffled —
      fine for a corpus with `<|bos|>`-delimited documents, but note that
      `train.py` samples random slices anyway and does not use `val_ids.bin`.
-4. Summary stats are printed: total tokens, number of `<|bos|>` markers found,
-   and wall-clock time.
+4. A tqdm bar tracks completed worker ranges; summary stats are printed:
+   total tokens, number of `<|bos|>` markers found, and wall-clock time.
 
 ### Usage
 
@@ -95,16 +109,18 @@ asserts this.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--input` | *(author's corpus path)* | Raw UTF-8 text file |
+| `--input` | `/home/chp/projects/get_data_huggingface/datasets/data_raw_2gb.txt` | Raw UTF-8 text file |
 | `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
 | `--out-dir` | `data` | Output directory |
+| `--workers` | `6` | Parallel encoding processes (`1` = sequential) |
 | `--split` | `train` | `train` or `both` |
 | `--ratio` | `0.95` | Train fraction when `--split both` |
 
 ## Corpus
 
-The training corpus is ~268 MB of Vietnamese text
-(`/home/chp/projects/get_data_huggingface/datasets/data_raw.txt`), which
-tokenizes to **57,815,468 tokens** (~116 MB as `uint16`). It is not committed
-to this repository (`data/` is gitignored); supply your own corpus via
-`--input`.
+The training corpus is ~2.15 GB of Vietnamese text
+(`/home/chp/projects/get_data_huggingface/datasets/data_raw_2gb.txt`), which
+tokenizes to roughly **460M tokens** (~920 MB as `uint16`; the exact count is
+printed by `prepare_data.py`). It replaces the old ~268 MB `data_raw.txt`
+corpus. It is not committed to this repository (`data/` is gitignored); supply
+your own corpus via `--input`.
