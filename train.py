@@ -79,14 +79,50 @@ def main() -> None:
     parser.add_argument("--log-interval", type=int, default=50)
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--device", default=None, help="e.g. cuda / cpu (default: cuda if available)")
+    parser.add_argument(
+        "--dtype",
+        choices=["bf16", "fp32"],
+        default="bf16",
+        help="compute dtype via torch.autocast (master weights stay fp32)",
+    )
+    parser.add_argument(
+        "--val-data",
+        default="data/val_ids.bin",
+        help="validation token-ID binary; validation is skipped if the file does not exist",
+    )
+    parser.add_argument("--eval-every", type=int, default=500, help="run validation every N steps")
+    parser.add_argument("--eval-batches", type=int, default=20, help="number of batches per validation run")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
+    # Warn when the GPU is too occupied to train on (e.g. shared with an inference server)
+    if device.type == "cuda":
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes < 2 * 1024**3:
+            tqdm.write(
+                f"Warning: only {free_bytes / 1e9:.1f} GB free VRAM on "
+                f"{torch.cuda.get_device_name(device)} — training may OOM; consider --device cpu"
+            )
+
+    log_path = Path(args.checkpoint).parent / "train.log"
+
+    def log(msg: str) -> None:
+        """Print to stderr and append the line to the training log file."""
+        tqdm.write(msg)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+
     # Raw uint16 binary produced by prepare_data.py
     data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int64))
     assert data.numel() > args.block_size + 1, "dataset too small for block_size"
+
+    # Optional validation set; skipped when the file does not exist
+    val_data = None
+    if args.val_data and Path(args.val_data).exists():
+        val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int64))
+        assert val_data.numel() > args.block_size + 1, "validation set too small for block_size"
 
     # Epoch mode takes precedence: derive the total step count from the dataset
     if args.epoch is not None:
@@ -105,7 +141,7 @@ def main() -> None:
         if "rng_cuda" in ckpt and torch.cuda.is_available():
             torch.cuda.set_rng_state(ckpt["rng_cuda"])
         if start_step >= max_steps:
-            tqdm.write(
+            log(
                 f"Checkpoint is already at step {start_step} >= max_steps {max_steps} — "
                 "nothing to train. Pass a larger --max-steps or --epoch."
             )
@@ -129,17 +165,37 @@ def main() -> None:
     if args.resume:
         optimizer.load_state_dict(ckpt["optimizer"])
 
-    def get_batch():
+    def get_batch(src, generator=None):
         # Random contiguous slices; targets are shifted by one (next-token prediction)
-        ix = torch.randint(data.numel() - args.block_size - 1, (args.batch_size,))
-        x = torch.stack([data[i : i + args.block_size] for i in ix])
-        y = torch.stack([data[i + 1 : i + args.block_size + 1] for i in ix])
+        ix = torch.randint(src.numel() - args.block_size - 1, (args.batch_size,), generator=generator)
+        x = torch.stack([src[i : i + args.block_size] for i in ix])
+        y = torch.stack([src[i + 1 : i + args.block_size + 1] for i in ix])
         return x.to(device), y.to(device)
+
+    # bf16 autocast: master weights stay fp32, compute runs in bf16
+    autocast_dtype = torch.bfloat16 if args.dtype == "bf16" else None
+
+    # Independent RNG for validation sampling so eval never perturbs the train batch stream
+    eval_gen = torch.Generator().manual_seed(args.seed)
+
+    def evaluate() -> float:
+        model.eval()
+        total = 0.0
+        with torch.inference_mode(), torch.autocast(
+            device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None
+        ):
+            for _ in range(args.eval_batches):
+                x, y = get_batch(val_data, generator=eval_gen)
+                _, loss = model(x, y)
+                total += loss.item()
+        model.train()
+        return total / args.eval_batches
 
     model.train()
     done = start_step
     window_loss = 0.0
     window_steps = 0
+    best_val = None
     t0 = time.time()
     pbar = tqdm(range(start_step, max_steps))
     try:
@@ -148,8 +204,9 @@ def main() -> None:
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
-            x, y = get_batch()
-            _, loss = model(x, y)
+            x, y = get_batch(data)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
+                _, loss = model(x, y)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
@@ -162,16 +219,24 @@ def main() -> None:
             tok_s = n_done * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
             pbar.set_postfix(loss=f"{window_loss / window_steps:.4f}", lr=f"{lr:.2e}", tok_s=f"{tok_s:.0f}")
             if window_steps == args.log_interval:
-                tqdm.write(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")
+                log(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")
                 window_loss = 0.0
                 window_steps = 0
+            if val_data is not None and done % args.eval_every == 0:
+                val_loss = evaluate()
+                log(f"step {done:>6} | val loss {val_loss:.4f}")
+                if best_val is None or val_loss < best_val:
+                    best_val = val_loss
+                    best_path = Path(args.checkpoint).parent / "best.pt"
+                    save_checkpoint(model, optimizer, done, best_path)
+                    log(f"New best val loss {val_loss:.4f} — saved {best_path}")
             if done % args.save_every == 0:
                 save_checkpoint(model, optimizer, done, args.checkpoint)
     except KeyboardInterrupt:
-        tqdm.write("Interrupted — saving checkpoint before exit.")
+        log("Interrupted — saving checkpoint before exit.")
 
     save_checkpoint(model, optimizer, done, args.checkpoint)
-    tqdm.write(f"Saved checkpoint (step {done}) to {args.checkpoint}")
+    log(f"Saved checkpoint (step {done}) to {args.checkpoint}")
 
 
 if __name__ == "__main__":
