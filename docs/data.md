@@ -30,15 +30,14 @@ fails loudly at data-prep time (and would break embedding shapes otherwise).
 
 `tokenizer_model/tokenizer_llm.py` retrains the tokenizer from scratch:
 
-- It globs **all `*.txt` files** in a hardcoded directory
-  (`/home/chp/projects/get_data_huggingface/datasets`) — edit the path before
-  running it elsewhere.
+- It globs **all `*.txt` files** in `--data-dir` (default:
+  `/home/chp/projects/get_data_huggingface/datasets` — override the flag when
+  running elsewhere).
 - It trains with the same settings as above (`vocab_size=4096`,
   `min_frequency=2`, the four special tokens).
-- It saves to **`data/tokenizer.json`**, *not* to
-  `tokenizer_model/tokenizer.json`. The committed tokenizer is the one under
-  `tokenizer_model/`, so after retraining you must copy the new file over (or
-  point `--tokenizer` at the new path) — the two locations can drift.
+- It saves to `--out`, which defaults to **`tokenizer_model/tokenizer.json`** —
+  the canonical, committed tokenizer. Retraining overwrites it in place; pass
+  `--out` to write somewhere else (e.g. a scratch copy) instead.
 
 After retraining, verify the vocabulary is still 4,096; if you change the
 vocabulary size, update `vocab_size` in `config_model.py` in the same commit.

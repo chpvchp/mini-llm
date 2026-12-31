@@ -1,9 +1,9 @@
 """Inspect MiniLLM parameter counts, memory footprint, and weight stats.
 
 Usage:
-    .venv/bin/python inspect_model.py
-    .venv/bin/python inspect_model.py --checkpoint checkpoints/ckpt.pt
-    .venv/bin/python inspect_model.py --checkpoint checkpoints/ckpt.pt --stats
+    .venv/bin/python information_model.py
+    .venv/bin/python information_model.py --checkpoint checkpoints/ckpt.pt
+    .venv/bin/python information_model.py --checkpoint checkpoints/ckpt.pt --stats
 """
 
 import argparse

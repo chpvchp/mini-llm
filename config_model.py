@@ -8,7 +8,7 @@ class MiniLLMConfig:
     d_model: int = 256
     n_layers: int = 4
     n_heads: int = 4
-    d_ff: int = 1408  # Typically ~8/3 * d_model, rounded to a multiple of 64 or 128
+    d_ff: int = 640  # Typically ~8/3 * d_model, rounded to a multiple of 64 or 128
     max_seq_len: int = 1024
     rope_base: float = 10000.0
     norm_eps: float = 1e-6
