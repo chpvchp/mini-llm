@@ -16,7 +16,7 @@ The committed tokenizer lives at `tokenizer_model/tokenizer.json` and is a
 | Pre-tokenizer | `ByteLevel(add_prefix_space=False)` |
 | Decoder | `ByteLevel` |
 | Unknown token | `<unk>` |
-| Special tokens | `<\|pad\|>`, `<\|unk\|>`, `<\|bos\|>`, `<\|eos\|>` |
+| Special tokens | `<\|pad\|>`, `<\|unk\|>`, `<\|bos\|>`, `<\|eos\|>`, `<\|system\|>`, `<\|user\|>`, `<\|assistant\|>`, `<\|end\|>` |
 
 Byte-level BPE operates on raw bytes, so it can represent **any** UTF-8 text
 without unknown-token fallbacks — a good fit for a small vocabulary. The
@@ -38,13 +38,21 @@ fails loudly at data-prep time (and would break embedding shapes otherwise).
   `/home/chp/projects/get_data_huggingface/datasets` — override the flag when
   running elsewhere).
 - It trains with the same settings as above (`vocab_size=4096`,
-  `min_frequency=2`, the four special tokens).
+  `min_frequency=2`, the eight special tokens — the four base tokens plus the
+  four chat-template tokens `<|system|>`, `<|user|>`, `<|assistant|>`,
+  `<|end|>` used by SFT).
 - It saves to `--out`, which defaults to **`tokenizer_model/tokenizer.json`** —
   the canonical, committed tokenizer. Retraining overwrites it in place; pass
   `--out` to write somewhere else (e.g. a scratch copy) instead.
 
 After retraining, verify the vocabulary is still 4,096; if you change the
 vocabulary size, update `vocab_size` in `config_model.py` in the same commit.
+
+> **Retraining shifts every BPE id.** The chat tokens were added by retraining
+> from scratch (not by appending to the existing file), so all merge ids moved.
+> After any retrain you must regenerate the token-ID binaries
+> (`prepare_data.py`) and retrain the model — old `data/*.bin` and checkpoints
+> refer to the previous id layout.
 
 ## The token-ID binary format
 

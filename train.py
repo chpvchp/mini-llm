@@ -1,10 +1,11 @@
-"""Train MiniLLM on the token-ID binary produced by prepare_data.py.
+"""Train MiniLLM: pretrain on a token-ID binary, or SFT on chat-formatted data.
 
 Usage:
-    .venv/bin/python train.py                          # steps mode: --max-steps 5000
+    .venv/bin/python train.py                          # pretrain: --max-steps 5000
     .venv/bin/python train.py --max-steps 10000
     .venv/bin/python train.py --epoch 3                # epoch mode (overrides --max-steps)
     .venv/bin/python train.py --resume                 # continue from --checkpoint
+    .venv/bin/python train.py --train-type sft         # SFT on data/sft.jsonl (chat JSONL)
 """
 
 import argparse
@@ -15,10 +16,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from tokenizers import Tokenizer
 from tqdm import tqdm
 
 from config_model import MiniLLMConfig
 from model import MiniLLM
+from sft_data import get_sft_batch, load_sft_dataset
 
 
 def save_checkpoint(model, optimizer, step, path, best_val=None) -> None:
@@ -90,6 +93,33 @@ def get_batch(src, block_size: int, batch_size: int, device, generator=None):
     return x.long().to(device), y.long().to(device)
 
 
+def _train_step_core(
+    model,
+    optimizer,
+    next_batch,
+    *,
+    accumulation_steps: int,
+    grad_clip: float,
+    device,
+    autocast_dtype,
+) -> float:
+    """One optimizer step = accumulation_steps micro-batches. The loss is scaled
+    by 1/N so the update matches a single batch of N * batch_size (memory unchanged).
+    ``next_batch`` is a zero-arg callable returning the next (x, y) pair.
+    Returns the mean micro-batch loss, comparable across accumulation settings."""
+    micro_loss = 0.0
+    for _ in range(accumulation_steps):
+        x, y = next_batch()
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
+            _, loss = model(x, y)
+        (loss / accumulation_steps).backward()
+        micro_loss += loss.item()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return micro_loss / accumulation_steps
+
+
 def train_step(
     model,
     optimizer,
@@ -102,25 +132,65 @@ def train_step(
     device,
     autocast_dtype,
 ) -> float:
-    """One optimizer step = accumulation_steps micro-batches. The loss is scaled
-    by 1/N so the update matches a single batch of N * batch_size (memory unchanged).
-    Returns the mean micro-batch loss, comparable across accumulation settings."""
-    micro_loss = 0.0
-    for _ in range(accumulation_steps):
-        x, y = get_batch(data, block_size, batch_size, device)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
-            _, loss = model(x, y)
-        (loss / accumulation_steps).backward()
-        micro_loss += loss.item()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-    optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
-    return micro_loss / accumulation_steps
+    """Pretrain step: random contiguous slices of the flat token stream, targets
+    shifted by one (next-token prediction). See ``_train_step_core``."""
+    return _train_step_core(
+        model,
+        optimizer,
+        lambda: get_batch(data, block_size, batch_size, device),
+        accumulation_steps=accumulation_steps,
+        grad_clip=grad_clip,
+        device=device,
+        autocast_dtype=autocast_dtype,
+    )
+
+
+def train_step_sft(
+    model,
+    optimizer,
+    inputs,
+    labels,
+    *,
+    batch_size: int,
+    accumulation_steps: int,
+    grad_clip: float,
+    device,
+    autocast_dtype,
+) -> float:
+    """SFT step: random padded chat samples whose labels are already loss-masked
+    (-100 off assistant turns). See ``_train_step_core``."""
+    return _train_step_core(
+        model,
+        optimizer,
+        lambda: get_sft_batch(inputs, labels, batch_size, device),
+        accumulation_steps=accumulation_steps,
+        grad_clip=grad_clip,
+        device=device,
+        autocast_dtype=autocast_dtype,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", default="data/train_ids.bin")
+    parser.add_argument(
+        "--train-type",
+        choices=["pretrain", "sft"],
+        default="pretrain",
+        help="pretrain: next-token prediction on a flat token stream; "
+        "sft: fine-tune on chat-formatted data (loss only on assistant turns)",
+    )
+    parser.add_argument(
+        "--data",
+        default=None,
+        help="training data: uint16 token-ID binary for pretrain "
+        "(default data/train_ids.bin), chat JSONL/JSON for sft "
+        "(default data/sft.jsonl)",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default="tokenizer_model/tokenizer.json",
+        help="tokenizer used to encode sft data (ignored for pretrain)",
+    )
     parser.add_argument("--checkpoint", default="checkpoints/latest.pt")
     parser.add_argument("--resume", action="store_true", help="continue from --checkpoint")
     parser.add_argument("--max-steps", type=int, default=5000, help="ignored when --epoch is set")
@@ -138,7 +208,12 @@ def main() -> None:
         default=1,
         help="accumulate gradients over N micro-batches per optimizer step (effective batch = N * batch_size, memory unchanged)",
     )
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="peak learning rate (default: 3e-4 for pretrain, 2e-5 for sft)",
+    )
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -161,6 +236,12 @@ def main() -> None:
     parser.add_argument("--eval-batches", type=int, default=20, help="number of batches per validation run")
     args = parser.parse_args()
 
+    # Resolve per-type defaults: --data and --lr depend on the training type.
+    if args.data is None:
+        args.data = "data/sft.jsonl" if args.train_type == "sft" else "data/train_ids.bin"
+    if args.lr is None:
+        args.lr = 2e-5 if args.train_type == "sft" else 3e-4
+
     # Fail fast on invalid arguments, before loading the (potentially multi-GB) dataset
     cfg = MiniLLMConfig()
     try:
@@ -181,6 +262,7 @@ def main() -> None:
             )
 
     log_path = Path(args.checkpoint).parent / "train.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
 
     def log(msg: str) -> None:
         """Print to stderr and append the line to the training log file."""
@@ -188,21 +270,47 @@ def main() -> None:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
 
-    # Raw uint16 binary produced by prepare_data.py. Vocab is 4096 (< 2^16), so
-    # token IDs fit in int32 — halves dataset RAM vs int64.
-    data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int32))
-    assert data.numel() > args.block_size + 1, "dataset too small for block_size"
+    log(f"train type: {args.train_type} | lr {args.lr:.2e} | data {args.data}")
 
-    # Optional validation set; skipped when the file does not exist
+    if args.train_type == "sft":
+        # Chat JSONL/JSON: tokenize on the fly into padded, loss-masked tensors.
+        tokenizer = Tokenizer.from_file(args.tokenizer)
+        sft_inputs, sft_labels, stats = load_sft_dataset(args.data, tokenizer, args.block_size)
+        skipped = f", {stats['skipped_long']} skipped (too long)" if stats["skipped_long"] else ""
+        log(f"SFT dataset: kept {stats['kept']}/{stats['total']} samples{skipped}")
+        data = None
+    else:
+        # Raw uint16 binary produced by prepare_data.py. Vocab is 4096 (< 2^16), so
+        # token IDs fit in int32 — halves dataset RAM vs int64.
+        data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int32))
+        assert data.numel() > args.block_size + 1, "dataset too small for block_size"
+        sft_inputs = sft_labels = None
+
+    # Optional validation set; skipped when the file does not exist.
+    # pretrain validates on a uint16 binary; sft validates on a chat JSONL
+    # (only when --val-data points at a .jsonl/.json file, otherwise skipped).
     val_data = None
+    val_sft = None
     if args.val_data and Path(args.val_data).exists():
-        val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int32))
-        assert val_data.numel() > args.block_size + 1, "validation set too small for block_size"
+        if args.train_type == "sft":
+            if Path(args.val_data).suffix in (".jsonl", ".json"):
+                val_tok = Tokenizer.from_file(args.tokenizer)
+                v_inputs, v_labels, _ = load_sft_dataset(args.val_data, val_tok, args.block_size)
+                val_sft = (v_inputs, v_labels)
+        else:
+            val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int32))
+            assert val_data.numel() > args.block_size + 1, "validation set too small for block_size"
+    has_val = val_data is not None or val_sft is not None
 
     # Epoch mode takes precedence: derive the total step count from the dataset.
     # Steps count optimizer steps, so accumulation divides the per-epoch count.
     if args.epoch is not None:
-        steps_per_epoch = data.numel() // (args.batch_size * args.block_size * args.accumulation_steps)
+        if args.train_type == "sft":
+            # Each sample is one block_size sequence; a step consumes
+            # batch_size * accumulation_steps samples.
+            steps_per_epoch = sft_inputs.shape[0] // (args.batch_size * args.accumulation_steps)
+        else:
+            steps_per_epoch = data.numel() // (args.batch_size * args.block_size * args.accumulation_steps)
         assert steps_per_epoch >= 1, "dataset too small for one batch (batch_size * block_size * accumulation_steps)"
         max_steps = args.epoch * steps_per_epoch
     else:
@@ -260,7 +368,10 @@ def main() -> None:
                 device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None
             ):
                 for _ in range(args.eval_batches):
-                    x, y = get_batch(val_data, args.block_size, args.batch_size, device, generator=eval_gen)
+                    if val_sft is not None:
+                        x, y = get_sft_batch(val_sft[0], val_sft[1], args.batch_size, device, generator=eval_gen)
+                    else:
+                        x, y = get_batch(val_data, args.block_size, args.batch_size, device, generator=eval_gen)
                     _, loss = model(x, y)
                     total += loss.item()
         finally:
@@ -280,18 +391,31 @@ def main() -> None:
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
-            # One optimizer step = accumulation_steps micro-batches (see train_step)
-            mean_loss = train_step(
-                model,
-                optimizer,
-                data,
-                block_size=args.block_size,
-                batch_size=args.batch_size,
-                accumulation_steps=args.accumulation_steps,
-                grad_clip=args.grad_clip,
-                device=device,
-                autocast_dtype=autocast_dtype,
-            )
+            # One optimizer step = accumulation_steps micro-batches
+            if args.train_type == "sft":
+                mean_loss = train_step_sft(
+                    model,
+                    optimizer,
+                    sft_inputs,
+                    sft_labels,
+                    batch_size=args.batch_size,
+                    accumulation_steps=args.accumulation_steps,
+                    grad_clip=args.grad_clip,
+                    device=device,
+                    autocast_dtype=autocast_dtype,
+                )
+            else:
+                mean_loss = train_step(
+                    model,
+                    optimizer,
+                    data,
+                    block_size=args.block_size,
+                    batch_size=args.batch_size,
+                    accumulation_steps=args.accumulation_steps,
+                    grad_clip=args.grad_clip,
+                    device=device,
+                    autocast_dtype=autocast_dtype,
+                )
             done = step + 1
 
             # Average raw micro-batch loss (comparable across accumulation settings)
@@ -304,7 +428,7 @@ def main() -> None:
                 log(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")
                 window_loss = 0.0
                 window_steps = 0
-            if val_data is not None and done % args.eval_every == 0:
+            if has_val and done % args.eval_every == 0:
                 val_loss = evaluate()
                 log(f"step {done:>6} | val loss {val_loss:.4f}")
                 if best_val is None or val_loss < best_val:

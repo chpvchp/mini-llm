@@ -26,6 +26,40 @@ with next-token prediction.
   replacement bookkeeping); `--epoch` mode simply derives a step count from the
   dataset size.
 
+## SFT
+
+`--train-type sft` fine-tunes the model on chat-formatted data instead of the
+flat pretraining stream.
+
+**Data format.** A JSONL file (one `{"messages": [...]}` per line) or a JSON
+array of such objects. Each `messages` entry is `{"role": ..., "content": ...}`
+with role in `system` / `user` / `assistant`; the last message must be
+`assistant`. The default `--data` is `data/sft.jsonl`.
+
+**Chat template.** `sft_data.render_chat` concatenates the turns with no
+separator (the special tokens are the separators):
+
+```
+<|bos|><|system|>{sys}<|end|><|user|>{u1}<|end|><|assistant|>{a1}<|end|><|eos|>
+```
+
+There are no newlines between turns on purpose: the token right after an
+assistant `<|end|>` must be a trainable target (the next `<|user|>` or the final
+`<|eos|>`) so the model learns to stop. A structural newline there would be
+masked and break that signal.
+
+**Loss mask.** Loss is computed only on assistant content, the `<|end|>` closing
+each assistant turn, and the final `<|eos|>`. Every other position is `-100`,
+which `F.cross_entropy` ignores by default — so `model.py` is unchanged. Samples
+whose token sequence does not fit `--block-size` are skipped (counted in the log).
+
+**LR.** The default peak LR drops to `2e-5` for SFT (vs `3e-4` for pretrain);
+pass `--lr` to override.
+
+**Validation.** For SFT, `--val-data` is used only when it points at an existing
+`.jsonl`/`.json` file; otherwise validation is skipped (the default
+`data/val_ids.bin` is a pretrain binary and is ignored).
+
 ## Optimizer
 
 AdamW with GPT-3-style settings:
@@ -149,13 +183,15 @@ val loss so far is checkpointed to `checkpoints/best.pt` (same format as
 
 | Flag | Default |
 |---|---|
-| `--data` | `data/train_ids.bin` |
+| `--train-type` | `pretrain` |
+| `--data` | `data/train_ids.bin` (pretrain) / `data/sft.jsonl` (sft) |
+| `--tokenizer` | `tokenizer_model/tokenizer.json` |
 | `--checkpoint` | `checkpoints/latest.pt` |
 | `--max-steps` | `5000` |
 | `--batch-size` | `8` |
 | `--block-size` | `512` |
 | `--accumulation-steps` | `1` |
-| `--lr` | `3e-4` |
+| `--lr` | `3e-4` (pretrain) / `2e-5` (sft) |
 | `--warmup-steps` | `100` |
 | `--weight-decay` | `0.1` |
 | `--grad-clip` | `1.0` |
