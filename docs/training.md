@@ -71,8 +71,9 @@ training, a single `.pt` file is written:
     "optimizer": optimizer.state_dict(),  # AdamW state, for --resume
     "config":    asdict(model.config),    # architecture is self-describing
     "step":      int,                     # steps completed
+    "best_val":  float | None,            # best val loss so far, for --resume
     "rng":       torch RNG state,         # so --resume reproduces the batch stream
-    "rng_cuda":  CUDA RNG state,          # only when CUDA is available
+    "rng_cuda":  CUDA RNG state,          # only when CUDA is available; of the training device
 }
 ```
 
@@ -92,10 +93,12 @@ rebuild the exact architecture without any external arguments — this is how
 `--resume` loads model + optimizer + RNG state from `--checkpoint` and continues
 from the stored step count (the LR schedule picks up where it left off, since it
 is a pure function of the step index; the restored RNG state makes the batch
-stream continue exactly where a fresh run would be). Without `--resume`,
-training starts from a freshly initialized model. If the checkpoint is already
-at or beyond `max_steps`, training warns and exits without overwriting the
-checkpoint.
+stream continue exactly where a fresh run would be). The stored `best_val` is
+restored too, so `best.pt` is only overwritten when the resumed run beats the
+pre-interruption best (older checkpoints lack the key and restart best-model
+tracking). Without `--resume`, training starts from a freshly initialized model.
+If the checkpoint is already at or beyond `max_steps`, training warns and exits
+without overwriting the checkpoint.
 
 ## bf16 autocast
 
