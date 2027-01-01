@@ -36,6 +36,7 @@ mini-llm/
 ├── train.py                 # training loop (AdamW, warmup + cosine LR, checkpoints)
 ├── generate.py              # sample text from a trained checkpoint
 ├── information_model.py     # parameter counts, memory footprint, weight stats
+├── tests/                   # pytest regression suite (see pytest.ini)
 ├── tokenizer_model/
 │   ├── tokenizer.json       # the committed byte-level BPE tokenizer (vocab 4096)
 │   └── tokenizer_llm.py     # script to retrain the tokenizer from scratch
@@ -62,6 +63,9 @@ tokenizers==0.23.3
 numpy==2.6.0
 tqdm==4.70.2
 ```
+
+Test-only dependencies are pinned separately in `requirements-dev.txt`
+(pytest), so the runtime install stays minimal.
 
 ## Setup
 
@@ -204,6 +208,34 @@ Training loss over the same run (windowed average, logged every 100 steps):
   binary format, and retraining the tokenizer
 - [docs/training.md](docs/training.md) — optimizer, LR schedule, checkpoint
   format, and resuming
+
+## Testing
+
+The regression suite lives in `tests/` and runs on CPU in a few seconds — it
+uses a small model config and synthetic data, so it never touches `data/` or
+`checkpoints/`:
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+What the suite guards:
+
+- `tests/test_model.py` — forward/loss contract, KV-cache decoding equivalence
+  (greedy, sampling, batched, rolling window), `generate()` parameter
+  validation, weight tying, RoPE buffer/checkpoint invariants, and unit tests
+  for RMSNorm / RoPE / SwiGLU.
+- `tests/test_train.py` — checkpoint save/load roundtrip (weights, config,
+  step, `best_val`, RNG state), legacy-checkpoint compatibility, the LR
+  schedule, gradient accumulation (bitwise against a hand-written baseline),
+  int32 dataset → long target casting, and fail-fast argument validation.
+- `tests/test_prepare_data.py` — `<|bos|>`-aligned byte-range splitting, the
+  worker encoder (output identical to sequential encoding), and the
+  tokenizer ↔ `config.vocab_size` sync.
+
+CI (`.github/workflows/tests.yml`) runs the suite on every push and pull
+request to `main`, on CPU-only torch wheels.
 
 ## Notes & gotchas
 

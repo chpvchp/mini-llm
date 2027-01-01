@@ -63,6 +63,59 @@ def lr_at(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_rati
     return min_lr + (peak_lr - min_lr) * cosine
 
 
+def validate_args(args, max_seq_len: int) -> None:
+    """Raise ValueError on invalid arguments. Called before loading the dataset so
+    bad values fail fast instead of after a multi-GB load (or mid-training)."""
+    if args.block_size > max_seq_len:
+        raise ValueError(f"--block-size ({args.block_size}) exceeds max_seq_len ({max_seq_len})")
+    for name, value in [
+        ("--eval-every", args.eval_every),
+        ("--save-every", args.save_every),
+        ("--log-interval", args.log_interval),
+        ("--accumulation-steps", args.accumulation_steps),
+    ]:
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0")
+
+
+def get_batch(src, block_size: int, batch_size: int, device, generator=None):
+    """Sample a batch of random contiguous slices; targets are shifted by one
+    (next-token prediction). The dataset is int32, but cross_entropy requires Long
+    targets, so cast at the batch boundary."""
+    ix = torch.randint(src.numel() - block_size - 1, (batch_size,), generator=generator)
+    x = torch.stack([src[i : i + block_size] for i in ix])
+    y = torch.stack([src[i + 1 : i + block_size + 1] for i in ix])
+    return x.long().to(device), y.long().to(device)
+
+
+def train_step(
+    model,
+    optimizer,
+    data,
+    *,
+    block_size: int,
+    batch_size: int,
+    accumulation_steps: int,
+    grad_clip: float,
+    device,
+    autocast_dtype,
+) -> float:
+    """One optimizer step = accumulation_steps micro-batches. The loss is scaled
+    by 1/N so the update matches a single batch of N * batch_size (memory unchanged).
+    Returns the mean micro-batch loss, comparable across accumulation settings."""
+    micro_loss = 0.0
+    for _ in range(accumulation_steps):
+        x, y = get_batch(data, block_size, batch_size, device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
+            _, loss = model(x, y)
+        (loss / accumulation_steps).backward()
+        micro_loss += loss.item()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return micro_loss / accumulation_steps
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", default="data/train_ids.bin")
@@ -108,16 +161,10 @@ def main() -> None:
 
     # Fail fast on invalid arguments, before loading the (potentially multi-GB) dataset
     cfg = MiniLLMConfig()
-    if args.block_size > cfg.max_seq_len:
-        parser.error(f"--block-size ({args.block_size}) exceeds max_seq_len ({cfg.max_seq_len})")
-    for name, value in [
-        ("--eval-every", args.eval_every),
-        ("--save-every", args.save_every),
-        ("--log-interval", args.log_interval),
-        ("--accumulation-steps", args.accumulation_steps),
-    ]:
-        if value <= 0:
-            parser.error(f"{name} must be > 0")
+    try:
+        validate_args(args, cfg.max_seq_len)
+    except ValueError as e:
+        parser.error(str(e))
 
     torch.manual_seed(args.seed)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -197,15 +244,6 @@ def main() -> None:
     if args.resume:
         optimizer.load_state_dict(ckpt["optimizer"])
 
-    def get_batch(src, generator=None):
-        # Random contiguous slices; targets are shifted by one (next-token prediction)
-        ix = torch.randint(src.numel() - args.block_size - 1, (args.batch_size,), generator=generator)
-        x = torch.stack([src[i : i + args.block_size] for i in ix])
-        y = torch.stack([src[i + 1 : i + args.block_size + 1] for i in ix])
-        # Cast to long at the batch boundary: the dataset is int32, but
-        # cross_entropy requires Long targets
-        return x.long().to(device), y.long().to(device)
-
     # bf16 autocast: master weights stay fp32, compute runs in bf16
     autocast_dtype = torch.bfloat16 if args.dtype == "bf16" else None
 
@@ -219,7 +257,7 @@ def main() -> None:
             device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None
         ):
             for _ in range(args.eval_batches):
-                x, y = get_batch(val_data, generator=eval_gen)
+                x, y = get_batch(val_data, args.block_size, args.batch_size, device, generator=eval_gen)
                 _, loss = model(x, y)
                 total += loss.item()
         model.train()
@@ -237,22 +275,22 @@ def main() -> None:
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
-            # One optimizer step = accumulation_steps micro-batches; the loss is
-            # scaled by 1/N so the update matches a single batch of N * batch_size
-            micro_loss = 0.0
-            for _ in range(args.accumulation_steps):
-                x, y = get_batch(data)
-                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
-                    _, loss = model(x, y)
-                (loss / args.accumulation_steps).backward()
-                micro_loss += loss.item()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+            # One optimizer step = accumulation_steps micro-batches (see train_step)
+            mean_loss = train_step(
+                model,
+                optimizer,
+                data,
+                block_size=args.block_size,
+                batch_size=args.batch_size,
+                accumulation_steps=args.accumulation_steps,
+                grad_clip=args.grad_clip,
+                device=device,
+                autocast_dtype=autocast_dtype,
+            )
             done = step + 1
 
             # Average raw micro-batch loss (comparable across accumulation settings)
-            window_loss += micro_loss / args.accumulation_steps
+            window_loss += mean_loss
             window_steps += 1
             n_done = step - start_step + 1
             tok_s = n_done * args.accumulation_steps * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
