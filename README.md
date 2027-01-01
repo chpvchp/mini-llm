@@ -34,6 +34,7 @@ mini-llm/
 ├── model.py                 # MiniLLM: RMSNorm, RoPE, attention, SwiGLU, generate()
 ├── prepare_data.py          # corpus text → uint16 token-ID binary
 ├── train.py                 # training loop (AdamW, warmup + cosine LR, checkpoints)
+├── sft_data.py              # chat-template rendering + loss-masked SFT batching
 ├── generate.py              # sample text from a trained checkpoint
 ├── information_model.py     # parameter counts, memory footprint, weight stats
 ├── tests/                   # pytest regression suite (see pytest.ini)
@@ -103,7 +104,11 @@ The script asserts that the tokenizer vocabulary matches `config_model.py`'s
 ### 2. Train
 
 ```bash
+# pretrain (default): next-token prediction on the flat token stream
 .venv/bin/python train.py --max-steps 5000
+
+# SFT: fine-tune on chat-formatted data (loss only on assistant turns)
+.venv/bin/python train.py --train-type sft --data data/sft.jsonl
 ```
 
 Checkpoints are written to `checkpoints/latest.pt` every `--save-every` steps
@@ -115,6 +120,15 @@ steps and the best model is saved to `checkpoints/best.pt`. Every log line is
 also appended to `checkpoints/train.log`. If your GPU runs out of memory, pass
 `--device cpu` — the 4.07M-parameter model still trains at ~2 iterations per
 second on CPU.
+
+**SFT** (`--train-type sft`) reads a chat dataset — JSONL (one
+`{"messages": [{"role": ..., "content": ...}, ...]}` per line) or a JSON array —
+and renders each conversation into the chat template
+`<|bos|><|system|>…<|end|><|user|>…<|end|><|assistant|>…<|end|><|eos|>`. Loss is
+computed only on assistant content, the `<|end|>` closing each assistant turn,
+and the final `<|eos|>`; everything else is masked. The default learning rate
+drops to `2e-5` for SFT (vs `3e-4` for pretrain). See
+[docs/training.md](docs/training.md#sft) for details.
 
 ### 3. Generate
 
@@ -162,7 +176,9 @@ Training loss over the same run (windowed average, logged every 100 steps):
 
 | Flag | Default | Description |
 |---|---|---|
-| `--data` | `data/train_ids.bin` | Token-ID binary from `prepare_data.py` |
+| `--train-type` | `pretrain` | `pretrain` (flat token stream) or `sft` (chat-formatted data) |
+| `--data` | `data/train_ids.bin` (pretrain) / `data/sft.jsonl` (sft) | uint16 token-ID binary for pretrain; chat JSONL/JSON for sft |
+| `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer used to encode sft data (ignored for pretrain) |
 | `--checkpoint` | `checkpoints/latest.pt` | Checkpoint path |
 | `--resume` | off | Continue training from `--checkpoint` |
 | `--max-steps` | `5000` | Total steps (ignored when `--epoch` is set) |
@@ -170,7 +186,7 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--batch-size` | `8` | Sequences per step |
 | `--block-size` | `512` | Sequence length per sample |
 | `--accumulation-steps` | `1` | Micro-batches per optimizer step (effective batch = N × batch-size, memory unchanged) |
-| `--lr` | `3e-4` | Peak learning rate |
+| `--lr` | `3e-4` (pretrain) / `2e-5` (sft) | Peak learning rate |
 | `--warmup-steps` | `100` | Linear warmup length |
 | `--weight-decay` | `0.1` | Applied to params with ≥2 dims only |
 | `--grad-clip` | `1.0` | Gradient norm clipping |
@@ -179,7 +195,7 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--seed` | `1337` | Random seed |
 | `--device` | auto | e.g. `cuda` / `cpu` |
 | `--dtype` | `bf16` | Compute dtype via autocast (`bf16` / `fp32`; weights stay fp32) |
-| `--val-data` | `data/val_ids.bin` | Validation binary; skipped if the file does not exist |
+| `--val-data` | `data/val_ids.bin` | Validation binary (pretrain) or chat JSONL (sft); skipped if it does not exist / is not a chat file for sft |
 | `--eval-every` | `500` | Run validation every N steps |
 | `--eval-batches` | `20` | Batches per validation run |
 
@@ -236,6 +252,10 @@ What the suite guards:
 - `tests/test_prepare_data.py` — `<|bos|>`-aligned byte-range splitting, the
   worker encoder (output identical to sequential encoding), and the
   tokenizer ↔ `config.vocab_size` sync.
+- `tests/test_sft_data.py` — chat-template rendering, the loss mask (only
+  assistant content + the closing `<|end|>` + the final `<|eos|>` are trained),
+  JSONL/JSON-array loading, padding, long-sample skipping, and the batching
+  contract.
 
 CI (`.github/workflows/tests.yml`) runs the suite on every push and pull
 request to `main`, on CPU-only torch wheels.
