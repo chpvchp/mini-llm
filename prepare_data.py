@@ -159,7 +159,9 @@ def _split_ranges(path: str, n_ranges: int) -> list[tuple[int, int]]:
             if pos is None:
                 raise ValueError(
                     f"no {BOS_MARKER!r} marker found at or after byte {target:,}; "
-                    f"cannot split the corpus into {n_ranges} ranges"
+                    f"cannot split the corpus into {n_ranges} ranges — the corpus "
+                    f"may be too small for this many ranges (try fewer --workers "
+                    f"or a larger corpus)"
                 )
             starts.append(pos)
     starts.append(size)
