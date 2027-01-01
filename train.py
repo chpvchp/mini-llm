@@ -94,6 +94,18 @@ def main() -> None:
     parser.add_argument("--eval-batches", type=int, default=20, help="number of batches per validation run")
     args = parser.parse_args()
 
+    # Fail fast on invalid arguments, before loading the (potentially multi-GB) dataset
+    cfg = MiniLLMConfig()
+    if args.block_size > cfg.max_seq_len:
+        parser.error(f"--block-size ({args.block_size}) exceeds max_seq_len ({cfg.max_seq_len})")
+    for name, value in [
+        ("--eval-every", args.eval_every),
+        ("--save-every", args.save_every),
+        ("--log-interval", args.log_interval),
+    ]:
+        if value <= 0:
+            parser.error(f"{name} must be > 0")
+
     torch.manual_seed(args.seed)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
