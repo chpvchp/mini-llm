@@ -45,7 +45,18 @@ def main() -> None:
     trainer = BpeTrainer(
         vocab_size=4096,
         min_frequency=2,
-        special_tokens=["<|pad|>", "<|unk|>", "<|bos|>", "<|eos|>"],
+        special_tokens=[
+            "<|pad|>",
+            "<|unk|>",
+            "<|bos|>",
+            "<|eos|>",
+            # Chat-template tokens for SFT (--train-type sft); <|end|> closes
+            # every turn, <|eos|> ends the whole conversation.
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|end|>",
+        ],
     )
 
     # 4. Train trực tiếp trên nhiều file .txt
