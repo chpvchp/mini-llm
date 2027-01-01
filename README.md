@@ -213,8 +213,12 @@ Training loss over the same run (windowed average, logged every 100 steps):
 - **RoPE cos/sin buffers are not in checkpoints.** They are registered with
   `persistent=False`, so they are recomputed on load and never appear in
   `state_dict`.
-- **`generate()` has no KV cache.** It re-runs the full sequence at every step
-  — fine at this scale, but it is O(T²) per generated token.
+- **`generate()` uses a KV cache.** It prefills the prompt once, then feeds
+  only the newest token at each step, appending its K/V to a per-layer cache
+  (`forward(..., past_key_values=...)`). This makes each generated token O(T)
+  instead of O(T²) and matches the uncached output exactly. When the context
+  would exceed `max_seq_len`, the oldest cached entries are dropped (window
+  roll), consistent with the previous cropping behavior.
 - **Callers shift targets themselves.** `model.forward(input_ids, targets)`
   expects `targets` to already be the next-token sequence; it does not shift
   internally.

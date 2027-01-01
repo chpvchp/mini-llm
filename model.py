@@ -102,15 +102,21 @@ class CausalSelfAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> torch.Tensor:
+        past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
             x: Input tensor of shape (B, T, d_model).
-            cos: RoPE cosine tensor of shape (1, 1, T, head_dim // 2).
-            sin: RoPE sine tensor of shape (1, 1, T, head_dim // 2).
+            cos: RoPE cosine tensor of shape (1, 1, L, head_dim // 2), where
+                L = T + cached length covers absolute positions 0..L-1.
+            sin: RoPE sine tensor of shape (1, 1, L, head_dim // 2).
+            past_key_value: Optional (K, V) cache of shape (B, n_heads, L_past,
+                head_dim) holding the UNROTATED keys/values of the preceding context.
 
         Returns:
-            Output tensor of shape (B, T, d_model).
+            (Output tensor of shape (B, T, d_model), updated (K, V) cache).
+            The cache stores UNROTATED K/V; RoPE is re-applied at the correct
+            absolute positions on every call, so window cropping stays consistent.
         """
         B, T, C = x.shape
 
@@ -120,18 +126,33 @@ class CausalSelfAttention(nn.Module):
         k = self.k_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # Step 2: Apply RoPE to Q and K (V remains unrotated)
-        q = apply_rope(q, cos, sin)
-        k = apply_rope(k, cos, sin)
+        # Step 2: Append the new K/V to the cache (cache holds UNROTATED K/V)
+        if past_key_value is not None:
+            past_k, past_v = past_key_value
+            k = torch.cat((past_k, k), dim=2)
+            v = torch.cat((past_v, v), dim=2)
+        L = k.shape[2]  # total context length = cached + new
+        cache_k, cache_v = k, v
 
-        # Step 3: Scaled Dot-Product Attention with causal masking
-        # (B, n_heads, T, head_dim) -> (B, n_heads, T, head_dim)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        # Step 3: Apply RoPE at absolute positions — K over 0..L-1, Q over its
+        # own T positions (L-T..L-1). V remains unrotated.
+        k = apply_rope(cache_k, cos, sin)
+        q = apply_rope(q, cos[:, :, L - T :, :], sin[:, :, L - T :, :])
 
-        # Step 4: Merge heads and project output back to d_model
+        # Step 4: Scaled Dot-Product Attention.
+        # Full sequence (no cache): causal mask. Decode step (cache, T=1): the
+        # single query sits at the last position, so every cached key is visible
+        # and no mask is needed.
+        if past_key_value is None:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            out = F.scaled_dot_product_attention(q, k, v)
+
+        # Step 5: Merge heads and project output back to d_model
         # (B, n_heads, T, head_dim) -> (B, T, n_heads, head_dim) -> (B, T, C)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
-        return self.o_proj(out)
+        # Return the UNROTATED K/V for the cache (re-rotated on the next call)
+        return self.o_proj(out), (cache_k, cache_v)
 
 
 class SwiGLU(nn.Module):
@@ -168,12 +189,14 @@ class DecoderBlock(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> torch.Tensor:
+        past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         # Attention sub-layer with residual connection
-        x = x + self.attn(self.norm1(x), cos, sin)
+        attn_out, cache = self.attn(self.norm1(x), cos, sin, past_key_value)
+        x = x + attn_out
         # Feed-forward sub-layer with residual connection
         x = x + self.ffn(self.norm2(x))
-        return x
+        return x, cache
 
 
 class MiniLLM(nn.Module):
@@ -234,12 +257,18 @@ class MiniLLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         targets: torch.Tensor | None = None,
+        past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Forward pass of MiniLLM.
 
         Args:
             input_ids: Token indices of shape (B, T).
             targets: Optional target token indices of shape (B, T) for loss computation.
+            past_key_values: Optional per-layer KV cache. Pass a (possibly empty)
+                list to enable caching; it is filled/updated IN PLACE with each
+                layer's (K, V) of shape (B, n_heads, L, head_dim) (unrotated).
+                When the context would exceed max_seq_len, the oldest cached
+                entries are dropped — matching generate()'s window cropping.
 
         Returns:
             A tuple (logits, loss):
@@ -251,15 +280,29 @@ class MiniLLM(nn.Module):
             f"Input sequence length ({T}) exceeds max_seq_len ({self.config.max_seq_len})"
         )
 
+        # Effective cached length; crop the window (drop oldest entries) so the
+        # total stays within max_seq_len, matching generate()'s crop semantics
+        cache = past_key_values if past_key_values else None
+        past_len = cache[0][0].shape[2] if cache else 0
+        if past_len + T > self.config.max_seq_len:
+            keep = self.config.max_seq_len - T  # T <= max_seq_len is asserted above
+            cache = [(k[:, :, -keep:, :], v[:, :, -keep:, :]) for (k, v) in cache]
+            past_len = keep
+        L = past_len + T  # total context length, <= max_seq_len
+
         # Embed token IDs: (B, T) -> (B, T, d_model)
         x = self.tok_emb(input_ids)
 
-        # Slice RoPE frequencies for current sequence length
-        cos, sin = self.rope(T)
+        # RoPE frequencies for the full context window (absolute positions 0..L-1)
+        cos, sin = self.rope(L)
 
-        # Pass through all decoder blocks
-        for layer in self.layers:
-            x = layer(x, cos, sin)
+        # Pass through all decoder blocks, threading the per-layer cache
+        new_cache = []
+        for i, layer in enumerate(self.layers):
+            x, (k, v) = layer(x, cos, sin, cache[i] if cache else None)
+            new_cache.append((k, v))
+        if past_key_values is not None:
+            past_key_values[:] = new_cache  # update the caller's list in place
 
         # Final normalization and projection to vocab logits
         x = self.norm(x)
@@ -310,14 +353,14 @@ class MiniLLM(nn.Module):
         self.eval()
 
         try:
-            for _ in range(max_new_tokens):
-                # Crop context window if sequence exceeds max_seq_len
-                idx_cond = input_ids[:, -self.config.max_seq_len :]
+            # KV cache: prefill the prompt once, then feed only the newest token
+            # at each step. The list is filled/updated in place by forward().
+            past_key_values: list = []
+            idx_cond = input_ids[:, -self.config.max_seq_len :]
+            logits, _ = self(idx_cond, past_key_values=past_key_values)
+            logits = logits[:, -1, :]
 
-                # Forward pass; only keep logits of the last time step: (B, vocab_size)
-                logits, _ = self(idx_cond)
-                logits = logits[:, -1, :]
-
+            for i in range(max_new_tokens):
                 if temperature == 0.0:
                     # Greedy decoding
                     next_token = torch.argmax(logits, dim=-1, keepdim=True)
@@ -338,6 +381,12 @@ class MiniLLM(nn.Module):
                 # Early stop if every sequence generated EOS
                 if eos_token_id is not None and (next_token == eos_token_id).all():
                     break
+
+                # Decode step: forward only the newest token; the cache holds the
+                # rest. Skipped on the last iteration (its logits are never used).
+                if i < max_new_tokens - 1:
+                    logits, _ = self(next_token, past_key_values=past_key_values)
+                    logits = logits[:, -1, :]
         finally:
             # Restore the caller's mode so generate() never leaves a
             # mid-training model stuck in eval()
