@@ -126,14 +126,15 @@ def main() -> None:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
 
-    # Raw uint16 binary produced by prepare_data.py
-    data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int64))
+    # Raw uint16 binary produced by prepare_data.py. Vocab is 4096 (< 2^16), so
+    # token IDs fit in int32 — halves dataset RAM vs int64.
+    data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int32))
     assert data.numel() > args.block_size + 1, "dataset too small for block_size"
 
     # Optional validation set; skipped when the file does not exist
     val_data = None
     if args.val_data and Path(args.val_data).exists():
-        val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int64))
+        val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int32))
         assert val_data.numel() > args.block_size + 1, "validation set too small for block_size"
 
     # Epoch mode takes precedence: derive the total step count from the dataset
@@ -182,7 +183,9 @@ def main() -> None:
         ix = torch.randint(src.numel() - args.block_size - 1, (args.batch_size,), generator=generator)
         x = torch.stack([src[i : i + args.block_size] for i in ix])
         y = torch.stack([src[i + 1 : i + args.block_size + 1] for i in ix])
-        return x.to(device), y.to(device)
+        # Cast to long at the batch boundary: the dataset is int32, but
+        # cross_entropy requires Long targets
+        return x.long().to(device), y.long().to(device)
 
     # bf16 autocast: master weights stay fp32, compute runs in bf16
     autocast_dtype = torch.bfloat16 if args.dtype == "bf16" else None
