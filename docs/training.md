@@ -94,7 +94,9 @@ saves), a single `.pt` file is written:
 
 Because the config is stored inside the checkpoint, `load_checkpoint()` can
 rebuild the exact architecture without any external arguments — this is how
-`generate.py` and `information_model.py` load models.
+`generate.py` and `information_model.py` load models. It reads the file with
+`weights_only=True` (checkpoints hold only tensors/dicts/primitives, so this
+is safe and explicit).
 
 > Note: RoPE cos/sin buffers are registered with `persistent=False`, so they
 > are recomputed on construction and never appear in the checkpoint.
@@ -128,8 +130,9 @@ If `--val-data` (default `data/val_ids.bin`, created by `prepare_data.py
 --split both`) exists, every `--eval-every` steps (default 500) the script
 averages the loss over `--eval-batches` (default 20) random val slices under
 `torch.inference_mode()` and logs it. Validation sampling uses an independent
-RNG generator, so it never perturbs the training batch stream. The lowest val
-loss so far is checkpointed to `checkpoints/best.pt` (same format as
+RNG generator, so it never perturbs the training batch stream, and train mode
+is restored via `try/finally` even if validation raises mid-eval. The lowest
+val loss so far is checkpointed to `checkpoints/best.pt` (same format as
 `latest.pt`). If the val file does not exist, validation is skipped silently.
 
 ## Logging

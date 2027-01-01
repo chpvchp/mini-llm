@@ -45,6 +45,8 @@ mini-llm/
 │   ├── data.md              # tokenizer & data pipeline
 │   └── training.md          # training loop & hyperparameters
 ├── requirements.txt
+├── requirements-dev.txt     # test-only deps (pytest)
+├── pytest.ini               # pytest config (pythonpath = repo root)
 ├── AGENTS.md                # notes for AI coding agents working on this repo
 ├── data/                    # (gitignored) train_ids.bin, val_ids.bin
 └── checkpoints/             # (gitignored) latest.pt
@@ -167,6 +169,7 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--epoch` | — | Train for N epochs; derives total steps, overrides `--max-steps` |
 | `--batch-size` | `8` | Sequences per step |
 | `--block-size` | `512` | Sequence length per sample |
+| `--accumulation-steps` | `1` | Micro-batches per optimizer step (effective batch = N × batch-size, memory unchanged) |
 | `--lr` | `3e-4` | Peak learning rate |
 | `--warmup-steps` | `100` | Linear warmup length |
 | `--weight-decay` | `0.1` | Applied to params with ≥2 dims only |
@@ -188,8 +191,8 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
 | `--prompt` | `Xin chào` | Prompt text |
 | `--max-new-tokens` | `100` | Maximum tokens to generate |
-| `--temperature` | `1.0` | Sampling temperature (`0` = greedy) |
-| `--top-k` | — | Restrict sampling to top-k tokens |
+| `--temperature` | `1.0` | Sampling temperature (`0` = greedy; must be ≥ 0) |
+| `--top-k` | — | Restrict sampling to top-k tokens (must be > 0) |
 | `--device` | auto | e.g. `cuda` / `cpu` |
 
 ### `information_model.py`
@@ -250,7 +253,9 @@ request to `main`, on CPU-only torch wheels.
   (`forward(..., past_key_values=...)`). This makes each generated token O(T)
   instead of O(T²) and matches the uncached output exactly. When the context
   would exceed `max_seq_len`, the oldest cached entries are dropped (window
-  roll), consistent with the previous cropping behavior.
+  roll), consistent with the previous cropping behavior. A cached forward call
+  with more than one token (chunked decoding) applies an explicit causal mask,
+  so it stays causal like the uncached path.
 - **Callers shift targets themselves.** `model.forward(input_ids, targets)`
   expects `targets` to already be the next-token sequence; it does not shift
   internally.

@@ -90,8 +90,12 @@ applied to Q and K, and attention is computed with PyTorch's fused
 `F.scaled_dot_product_attention(...)`. Heads are merged back and projected by
 `o_proj`. An optional `past_key_value` cache of *unrotated* K/V can be passed
 in: new K/V are appended to it, RoPE is re-applied over the full context, and
-the updated cache is returned. With a cache the single new query sees every
-cached key, so no causal mask is needed; without one, `is_causal=True`.
+the updated cache is returned. Masking depends on the call shape: without a
+cache, `is_causal=True`; with a cache and `T=1` (the `generate()` decode
+step), the single query sits at the last position so every cached key is
+visible and no mask is needed; with a cache and `T>1` (chunked decoding),
+query `i` sits at absolute position `L-T+i` and an explicit causal mask
+restricts it to keys `0..L-T+i` (issue #15).
 
 ### SwiGLU
 
@@ -184,6 +188,9 @@ Autoregressive sampling loop:
 - `temperature == 0.0` → greedy (`argmax`); otherwise logits are divided by the
   temperature, optionally filtered to top-k, and sampled with
   `torch.multinomial`.
+- `temperature < 0` or `top_k <= 0` raise `ValueError` **before** the model is
+  switched to eval mode, so an invalid call never leaves a mid-training model
+  stuck in eval.
 - Generation stops early when **every** sequence in the batch has produced
   `eos_token_id` (if provided).
 
