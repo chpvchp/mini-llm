@@ -111,6 +111,26 @@ class TestKVCacheEquivalence:
         assert out.shape == (1, 9)
         assert torch.equal(out[:, 8:], full[:, 8:9])
 
+    def test_chunked_decode_with_cache_matches_full_forward(
+        self, small_model, small_config
+    ):
+        # Issue #15: a cached multi-token call must respect causality. Prefill
+        # 5 tokens without cache, then feed the remaining 7 tokens WITH cache:
+        # the result must match a single full-sequence forward (up to float
+        # re-association noise) with identical argmax. Before the fix, the
+        # missing mask leaked future keys (deviation ~3.5e-2 at the first
+        # cached position).
+        torch.manual_seed(123)
+        ids = torch.randint(0, small_config.vocab_size, (1, 12))
+        logits_full, _ = small_model(ids)
+
+        past = []
+        logits_pre, _ = small_model(ids[:, :5], past_key_values=past)
+        logits_chunk, _ = small_model(ids[:, 5:], past_key_values=past)
+        logits_cached = torch.cat((logits_pre, logits_chunk), dim=1)
+        assert torch.allclose(logits_full, logits_cached, atol=1e-2)
+        assert torch.equal(logits_full.argmax(-1), logits_cached.argmax(-1))
+
     def test_forward_with_cache_matches_full_forward(self, small_model, small_config):
         # The cache path generate() actually uses: prefill once (no cache), then
         # decode one token at a time. Prefill must be bitwise identical to a
