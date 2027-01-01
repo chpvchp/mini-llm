@@ -142,11 +142,18 @@ class CausalSelfAttention(nn.Module):
         # Step 4: Scaled Dot-Product Attention.
         # Full sequence (no cache): causal mask. Decode step (cache, T=1): the
         # single query sits at the last position, so every cached key is visible
-        # and no mask is needed.
+        # and no mask is needed. Cached multi-token chunk (T>1): query i sits at
+        # absolute position L-T+i and may only attend to keys 0..L-T+i, so an
+        # explicit causal mask is required (issue #15).
         if past_key_value is None:
             out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        else:
+        elif T == 1:
             out = F.scaled_dot_product_attention(q, k, v)
+        else:
+            mask = torch.ones(T, L, dtype=torch.bool, device=q.device).tril(
+                diagonal=L - T
+            )
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
         # Step 5: Merge heads and project output back to d_model
         # (B, n_heads, T, head_dim) -> (B, T, n_heads, head_dim) -> (B, T, C)
