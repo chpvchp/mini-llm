@@ -21,8 +21,8 @@ from config_model import MiniLLMConfig
 from model import MiniLLM
 
 
-def save_checkpoint(model, optimizer, step, path) -> None:
-    """Save model weights, optimizer state, config, step count, and RNG state to one .pt file."""
+def save_checkpoint(model, optimizer, step, path, best_val=None) -> None:
+    """Save model weights, optimizer state, config, step count, best val loss, and RNG state to one .pt file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {
@@ -30,11 +30,17 @@ def save_checkpoint(model, optimizer, step, path) -> None:
         "optimizer": optimizer.state_dict(),
         "config": asdict(model.config),
         "step": step,
+        # Best validation loss so far, so --resume keeps tracking the best model
+        "best_val": best_val,
         # RNG state so --resume reproduces the same batch stream
         "rng": torch.get_rng_state(),
     }
     if torch.cuda.is_available():
-        state["rng_cuda"] = torch.cuda.get_rng_state()
+        # Save the RNG state of the device the model actually trains on,
+        # not just the current CUDA device (matters on multi-GPU)
+        dev = next(model.parameters()).device
+        dev_idx = dev.index if dev.type == "cuda" and dev.index is not None else torch.cuda.current_device()
+        state["rng_cuda"] = torch.cuda.get_rng_state(dev_idx)
     torch.save(state, path)
 
 
@@ -145,6 +151,7 @@ def main() -> None:
     else:
         max_steps = args.max_steps
 
+    best_val = None
     if args.resume:
         model, ckpt = load_checkpoint(args.checkpoint, device)
         start_step = ckpt["step"]
@@ -152,7 +159,11 @@ def main() -> None:
         if "rng" in ckpt:
             torch.set_rng_state(ckpt["rng"].cpu())
         if "rng_cuda" in ckpt and torch.cuda.is_available():
-            torch.cuda.set_rng_state(ckpt["rng_cuda"].cpu())
+            # Restore to the device training actually runs on (multi-GPU safe)
+            dev_idx = device.index if device.type == "cuda" and device.index is not None else torch.cuda.current_device()
+            torch.cuda.set_rng_state(ckpt["rng_cuda"].cpu(), dev_idx)
+        # Keep best-model tracking across resumes (older checkpoints lack the key)
+        best_val = ckpt.get("best_val", None)
         if start_step >= max_steps:
             log(
                 f"Checkpoint is already at step {start_step} >= max_steps {max_steps} — "
@@ -210,7 +221,6 @@ def main() -> None:
     done = start_step
     window_loss = 0.0
     window_steps = 0
-    best_val = None
     t0 = time.time()
     pbar = tqdm(range(start_step, max_steps))
     try:
@@ -243,14 +253,14 @@ def main() -> None:
                 if best_val is None or val_loss < best_val:
                     best_val = val_loss
                     best_path = Path(args.checkpoint).parent / "best.pt"
-                    save_checkpoint(model, optimizer, done, best_path)
+                    save_checkpoint(model, optimizer, done, best_path, best_val)
                     log(f"New best val loss {val_loss:.4f} — saved {best_path}")
             if done % args.save_every == 0:
-                save_checkpoint(model, optimizer, done, args.checkpoint)
+                save_checkpoint(model, optimizer, done, args.checkpoint, best_val)
     except KeyboardInterrupt:
         log("Interrupted — saving checkpoint before exit.")
 
-    save_checkpoint(model, optimizer, done, args.checkpoint)
+    save_checkpoint(model, optimizer, done, args.checkpoint, best_val)
     log(f"Saved checkpoint (step {done}) to {args.checkpoint}")
 
 
