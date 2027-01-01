@@ -73,10 +73,16 @@ def main() -> None:
         "--epoch",
         type=int,
         default=None,
-        help="train for N epochs (total steps = epoch * dataset_size // (batch_size * block_size)); overrides --max-steps",
+        help="train for N epochs (total steps = epoch * dataset_size // (batch_size * block_size * accumulation_steps)); overrides --max-steps",
     )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--block-size", type=int, default=512)
+    parser.add_argument(
+        "--accumulation-steps",
+        type=int,
+        default=1,
+        help="accumulate gradients over N micro-batches per optimizer step (effective batch = N * batch_size, memory unchanged)",
+    )
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--weight-decay", type=float, default=0.1)
@@ -108,6 +114,7 @@ def main() -> None:
         ("--eval-every", args.eval_every),
         ("--save-every", args.save_every),
         ("--log-interval", args.log_interval),
+        ("--accumulation-steps", args.accumulation_steps),
     ]:
         if value <= 0:
             parser.error(f"{name} must be > 0")
@@ -143,10 +150,11 @@ def main() -> None:
         val_data = torch.from_numpy(np.fromfile(args.val_data, dtype=np.uint16).astype(np.int32))
         assert val_data.numel() > args.block_size + 1, "validation set too small for block_size"
 
-    # Epoch mode takes precedence: derive the total step count from the dataset
+    # Epoch mode takes precedence: derive the total step count from the dataset.
+    # Steps count optimizer steps, so accumulation divides the per-epoch count.
     if args.epoch is not None:
-        steps_per_epoch = data.numel() // (args.batch_size * args.block_size)
-        assert steps_per_epoch >= 1, "dataset too small for one batch (batch_size * block_size)"
+        steps_per_epoch = data.numel() // (args.batch_size * args.block_size * args.accumulation_steps)
+        assert steps_per_epoch >= 1, "dataset too small for one batch (batch_size * block_size * accumulation_steps)"
         max_steps = args.epoch * steps_per_epoch
     else:
         max_steps = args.max_steps
@@ -229,19 +237,25 @@ def main() -> None:
             for group in optimizer.param_groups:
                 group["lr"] = lr
 
-            x, y = get_batch(data)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
-                _, loss = model(x, y)
-            loss.backward()
+            # One optimizer step = accumulation_steps micro-batches; the loss is
+            # scaled by 1/N so the update matches a single batch of N * batch_size
+            micro_loss = 0.0
+            for _ in range(args.accumulation_steps):
+                x, y = get_batch(data)
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None):
+                    _, loss = model(x, y)
+                (loss / args.accumulation_steps).backward()
+                micro_loss += loss.item()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             done = step + 1
 
-            window_loss += loss.item()
+            # Average raw micro-batch loss (comparable across accumulation settings)
+            window_loss += micro_loss / args.accumulation_steps
             window_steps += 1
             n_done = step - start_step + 1
-            tok_s = n_done * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
+            tok_s = n_done * args.accumulation_steps * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
             pbar.set_postfix(loss=f"{window_loss / window_steps:.4f}", lr=f"{lr:.2e}", tok_s=f"{tok_s:.0f}")
             if window_steps == args.log_interval:
                 log(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")
