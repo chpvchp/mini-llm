@@ -56,8 +56,9 @@ data/train_ids.bin   # uint16 token IDs, no header
 data/val_ids.bin     # optional, with --split both
 ```
 
-`data/` is currently empty — the old 268 MB-corpus binaries were removed;
-regenerate them from the 2 GB corpus with the commands below.
+`data/` currently holds `train_ids.bin` (~836 MB, ~437M tokens) and
+`val_ids.bin` (~44 MB), regenerated from the 2 GB corpus with the commands
+below. Both are gitignored — regenerate them any time.
 
 Load it with:
 
@@ -78,9 +79,11 @@ Encoding is parallel (`--workers`, default 6):
    later range starts at the first `<|bos|>` at or after its proportional
    target). `<|bos|>` is pure ASCII, so byte offsets are always
    character-aligned in the UTF-8 file. Workers pull ranges from the pool, so
-   the progress bar updates every few seconds even on a multi-GB corpus.
+   the progress bar updates every few seconds even on a multi-GB corpus. A
+   corpus too small for the requested number of ranges fails with an error
+   suggesting fewer `--workers` (or a larger corpus).
 2. Each range is decoded incrementally, accumulated until it reaches
-   reaches **`CHUNK_CHARS` (1M) characters**, then cuts at the last `<|bos|>`
+   **`CHUNK_CHARS` (1M) characters**, then cuts at the last `<|bos|>`
    document boundary: the whole documents before the cut are encoded with
    `add_special_tokens=False` (the corpus already contains `<|bos|>` markers,
    so none are added), and the remainder — starting with `<|bos|>` — is carried
@@ -94,8 +97,9 @@ Encoding is parallel (`--workers`, default 6):
    - `train` (default): the whole corpus is written to `train_ids.bin`.
    - `both`: a **sequential** cut at `--ratio` (default 0.95) writes
      `train_ids.bin` + `val_ids.bin`. The split is positional, not shuffled —
-     fine for a corpus with `<|bos|>`-delimited documents, but note that
-     `train.py` samples random slices anyway and does not use `val_ids.bin`.
+     fine for a corpus with `<|bos|>`-delimited documents. `train.py` uses
+     `val_ids.bin` as its default `--val-data` for periodic validation; the
+     training batches themselves are random slices of `train_ids.bin`.
 4. A tqdm bar tracks completed worker ranges; summary stats are printed:
    total tokens, number of `<|bos|>` markers found, and wall-clock time.
 
