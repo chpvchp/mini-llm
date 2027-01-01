@@ -289,14 +289,23 @@ class MiniLLM(nn.Module):
         Args:
             input_ids: Prompt token indices of shape (B, T).
             max_new_tokens: Maximum number of new tokens to generate.
-            temperature: Sampling temperature (0.0 for greedy decoding).
-            top_k: If set, restrict sampling to the top-k highest-probability tokens.
+            temperature: Sampling temperature (0.0 for greedy decoding; must be >= 0).
+            top_k: If set, restrict sampling to the top-k highest-probability tokens
+                (must be > 0).
             eos_token_id: Optional token ID that stops generation when produced
                 by all sequences in the batch.
 
         Returns:
             Token indices of shape (B, T + generated_len).
+
+        Raises:
+            ValueError: If temperature < 0 or top_k is set to a non-positive value.
         """
+        if temperature < 0:
+            raise ValueError(f"temperature must be >= 0, got {temperature}")
+        if top_k is not None and top_k <= 0:
+            raise ValueError(f"top_k must be > 0 or None, got {top_k}")
+
         was_training = self.training
         self.eval()
 
