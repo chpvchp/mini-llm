@@ -16,7 +16,8 @@ with next-token prediction.
 ## Data loading & batching
 
 - The binary is loaded with `np.fromfile(..., dtype=np.uint16)` and cast to
-  `int64`; the script asserts the dataset is larger than one block.
+  `int32` (vocab 4096 < 2^16, so IDs fit — halves dataset RAM); the script
+  asserts the dataset is larger than one block.
 - Each step samples `--batch-size` **random contiguous slices** of
   `--block-size` tokens. Targets are the same slices shifted by one position
   (`x[i : i+T]`, `y[i+1 : i+T+1]`) — the model's `forward()` does not shift
@@ -51,9 +52,22 @@ The LR is written into every optimizer param group at the start of each step.
 
 ## Steps vs. epochs
 
-- Default (`--max-steps N`): train for exactly N steps (default 5000).
-- `--epoch N`: `steps_per_epoch = dataset_size // (batch_size * block_size)`,
+All step counts (`--max-steps`, `--epoch`, `--eval-every`, `--save-every`) count
+**optimizer steps**, not micro-batches — the LR schedule and resume semantics are
+unchanged by `--accumulation-steps`.
+
+- Default (`--max-steps N`): train for exactly N optimizer steps (default 5000).
+- `--epoch N`: `steps_per_epoch = dataset_size // (batch_size * block_size * accumulation_steps)`,
   total steps = `N * steps_per_epoch`. **Overrides `--max-steps`.**
+
+## Gradient accumulation
+
+`--accumulation-steps N` (default 1) accumulates gradients over N micro-batches
+before each `optimizer.step()`, so the effective batch is `N × batch_size` with
+unchanged activation memory. The loss is scaled by `1/N` before `backward()`, so
+the update matches a single large batch; gradient clipping and the LR schedule
+still run once per optimizer step. The logged `loss` is the raw (unscaled)
+micro-batch loss; `tok_s` counts every micro-batch processed.
 
 ## Gradient clipping
 
@@ -136,6 +150,7 @@ loss so far is checkpointed to `checkpoints/best.pt` (same format as
 | `--max-steps` | `5000` |
 | `--batch-size` | `8` |
 | `--block-size` | `512` |
+| `--accumulation-steps` | `1` |
 | `--lr` | `3e-4` |
 | `--warmup-steps` | `100` |
 | `--weight-decay` | `0.1` |
