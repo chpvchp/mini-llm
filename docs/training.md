@@ -77,7 +77,8 @@ before every optimizer step.
 ## Checkpoints
 
 Every `--save-every` steps (default 1000), on `Ctrl-C`, and at the end of
-training, a single `.pt` file is written:
+training (skipped if the final step was already one of the `--save-every`
+saves), a single `.pt` file is written:
 
 ```python
 {

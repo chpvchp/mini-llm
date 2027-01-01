@@ -110,8 +110,9 @@ class TestSplitRanges:
     def test_raises_when_no_marker_ahead(self, tmp_path):
         path = tmp_path / "nomarker.txt"
         path.write_text("khong co marker nao o day", encoding="utf-8")
-        with pytest.raises(ValueError, match="<\\|bos\\|>"):
+        with pytest.raises(ValueError, match="--workers") as exc_info:
             prepare_data._split_ranges(str(path), 2)
+        assert "<|bos|>" in str(exc_info.value)
 
 
 # ---------------------------------------------------------------------------

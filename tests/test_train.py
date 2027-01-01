@@ -133,6 +133,54 @@ class TestCheckpoint:
         assert result.returncode == 0, result.stderr
         assert "Saved checkpoint" in result.stdout + result.stderr
 
+    @pytest.mark.parametrize(
+        "max_steps,save_every,expected",
+        [
+            # Last step is a multiple of save-every: the loop already saved at
+            # that step, so the final save must be skipped (no redundant write)
+            (4, 2, "Checkpoint already saved at step 4"),
+            # Last step is mid-interval: the final save is the only one
+            (3, 2, "Saved checkpoint (step 3)"),
+            # Loop never ran (--max-steps 0): the final save is the only one
+            (0, 2, "Saved checkpoint (step 0)"),
+        ],
+    )
+    def test_final_save_skipped_when_loop_already_saved(
+        self, tmp_path, small_config, max_steps, save_every, expected
+    ):
+        repo_root = Path(__file__).resolve().parents[1]
+        data = tmp_path / "synthetic.bin"
+        rng = np.random.default_rng(0)
+        rng.integers(0, small_config.vocab_size, size=4096, dtype=np.uint16).tofile(data)
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--data", str(data),
+                "--checkpoint", str(tmp_path / "ckpt.pt"),
+                "--max-steps", str(max_steps),
+                "--batch-size", "2",
+                "--block-size", "16",
+                "--eval-every", "1000",
+                "--save-every", str(save_every),
+                "--log-interval", "1000",
+                "--device", "cpu",
+                "--dtype", "fp32",
+                "--val-data", str(tmp_path / "nonexistent.bin"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=repo_root,
+        )
+        assert result.returncode == 0, result.stderr
+        output = result.stdout + result.stderr
+        assert expected in output
+        assert (tmp_path / "ckpt.pt").exists()
+        if max_steps == 4:
+            assert "Saved checkpoint (step 4)" not in output
+
 
 # ---------------------------------------------------------------------------
 # LR schedule

@@ -46,7 +46,9 @@ def save_checkpoint(model, optimizer, step, path, best_val=None) -> None:
 
 def load_checkpoint(path, device):
     """Rebuild a MiniLLM from a checkpoint. Returns (model, checkpoint_dict)."""
-    ckpt = torch.load(path, map_location=device)
+    # weights_only=True: checkpoints hold only tensors/dicts/primitives; explicit
+    # for consistency with information_model.py and safety against default changes
+    ckpt = torch.load(path, map_location=device, weights_only=True)
     config = MiniLLMConfig(**ckpt["config"])
     model = MiniLLM(config).to(device)
     model.load_state_dict(ckpt["model"])
@@ -253,14 +255,17 @@ def main() -> None:
     def evaluate() -> float:
         model.eval()
         total = 0.0
-        with torch.inference_mode(), torch.autocast(
-            device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None
-        ):
-            for _ in range(args.eval_batches):
-                x, y = get_batch(val_data, args.block_size, args.batch_size, device, generator=eval_gen)
-                _, loss = model(x, y)
-                total += loss.item()
-        model.train()
+        try:
+            with torch.inference_mode(), torch.autocast(
+                device.type, dtype=torch.bfloat16, enabled=autocast_dtype is not None
+            ):
+                for _ in range(args.eval_batches):
+                    x, y = get_batch(val_data, args.block_size, args.batch_size, device, generator=eval_gen)
+                    _, loss = model(x, y)
+                    total += loss.item()
+        finally:
+            # Always restore train mode, even if validation raises mid-eval
+            model.train()
         return total / args.eval_batches
 
     model.train()
@@ -312,8 +317,15 @@ def main() -> None:
     except KeyboardInterrupt:
         log("Interrupted — saving checkpoint before exit.")
 
-    save_checkpoint(model, optimizer, done, args.checkpoint, best_val)
-    log(f"Saved checkpoint (step {done}) to {args.checkpoint}")
+    # The loop already saves every --save-every steps; skip the redundant
+    # final write when the last step was one of those (on an interrupt
+    # mid-interval this save is still the only one). done == start_step means
+    # the loop never ran (e.g. --max-steps 0), so nothing was saved yet.
+    if done % args.save_every != 0 or done == start_step:
+        save_checkpoint(model, optimizer, done, args.checkpoint, best_val)
+        log(f"Saved checkpoint (step {done}) to {args.checkpoint}")
+    else:
+        log(f"Checkpoint already saved at step {done} (save-every interval).")
 
 
 if __name__ == "__main__":
