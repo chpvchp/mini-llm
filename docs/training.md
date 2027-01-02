@@ -13,6 +13,64 @@ prepare_data.py  →  data/train_ids.bin  →  train.py  →  checkpoints/latest
 (see [data.md](data.md)) and trains MiniLLM (see [architecture.md](architecture.md))
 with next-token prediction.
 
+## Dataset structure
+
+`--train-type` selects one of two dataset shapes, each with its own on-disk
+structure.
+
+### Pretrain — raw text with `<|bos|> … <|eos|>` document markers
+
+The pretraining corpus is a single raw UTF-8 text file in which **every
+document is wrapped in `<|bos|> … <|eos|>` markers** — `<|bos|>` opens a
+document, `<|eos|>` closes it:
+
+```
+<|bos|>document one text<|eos|><|bos|>document two text<|eos|>…
+```
+
+`prepare_data.py` tokenizes the file into a flat `uint16` token-ID binary
+(`data/train_ids.bin`, plus `data/val_ids.bin` with `--split both`). The
+markers are load-bearing, not decoration: `<|bos|>` is the **document
+boundary** the parallel tokenizer aligns byte ranges and streaming chunks to,
+which is what makes the parallel output identical to encoding the whole file
+at once (see [data.md](data.md)). A corpus with no `<|bos|>` markers fails
+loudly at data-prep time.
+
+After tokenization the document boundaries are *not* preserved as separate
+sequences — training samples random contiguous slices of one long token
+stream (next-token prediction), as described in the next section.
+
+### SFT — chat-completion `messages`
+
+`--train-type sft` reads **chat-completion `messages` lists** — the same
+shape as OpenAI-style chat APIs. Each sample is a JSON object with a
+`messages` field (a bare list of messages is also accepted):
+
+```json
+{"messages": [
+  {"role": "system",    "content": "Bạn là một trợ lý hữu ích."},
+  {"role": "user",      "content": "Xin chào"},
+  {"role": "assistant", "content": "Chào bạn! Tôi có thể giúp gì cho bạn?"}
+]}
+```
+
+Structure rules enforced by `sft_data` (rendering and loss-mask details are in
+the [SFT](#sft) section below):
+
+- `role` ∈ `system` / `user` / `assistant`; a leading `system` message is
+  optional.
+- `content` is a non-empty string and must **not** contain any special token
+  (`<|bos|>`, `<|user|>`, `<|end|>`, …) — those would break the turn
+  structure.
+- The **last message must be `assistant`** — that is the reply the model is
+  trained to produce.
+- The file is JSONL (one sample per line) or a JSON array; the default path
+  is `data/sft.jsonl`.
+
+Each conversation is rendered into the chat template
+`<|bos|><|system|>…<|end|><|user|>…<|end|><|assistant|>…<|end|><|eos|>`, and
+loss is computed only on the assistant turns.
+
 ## Data loading & batching
 
 - The binary is loaded with `np.fromfile(..., dtype=np.uint16)` and cast to
