@@ -131,6 +131,27 @@ class TestKVCacheEquivalence:
         assert torch.allclose(logits_full, logits_cached, atol=1e-2)
         assert torch.equal(logits_full.argmax(-1), logits_cached.argmax(-1))
 
+    def test_chunk_filling_max_seq_len_drops_entire_cache(
+        self, small_model, small_config
+    ):
+        # A cached chunk whose length equals max_seq_len must drop the whole
+        # cache: keep == 0 used to slice `-0:`, which keeps every entry, so
+        # attention ran over past_len + max_seq_len positions while the RoPE
+        # table only has max_seq_len (broadcast RuntimeError, e.g. 48 vs 32).
+        # Prefill 16 tokens, then feed a 32-token (== max_seq_len) chunk with
+        # cache: the result must match a full forward of the surviving window
+        # — bitwise, since the dropped cache leaves the no-cache code path.
+        torch.manual_seed(123)
+        ids = torch.randint(0, small_config.vocab_size, (1, 48))
+        ref, _ = small_model(ids[:, 16:])
+
+        past = []
+        small_model(ids[:, :16], past_key_values=past)
+        logits, _ = small_model(ids[:, 16:], past_key_values=past)
+        assert torch.equal(logits, ref)
+        # The caller's cache list is updated in place to the new window
+        assert past[0][0].shape[2] == small_config.max_seq_len
+
     def test_forward_with_cache_matches_full_forward(self, small_model, small_config):
         # The cache path generate() actually uses: prefill once (no cache), then
         # decode one token at a time. Prefill must be bitwise identical to a
