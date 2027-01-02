@@ -6,6 +6,7 @@ Usage:
     .venv/bin/python train.py --epoch 3                # epoch mode (overrides --max-steps)
     .venv/bin/python train.py --resume                 # continue from --checkpoint
     .venv/bin/python train.py --train-type sft         # SFT on data/sft.jsonl (chat JSONL)
+    .venv/bin/python train.py --train-type sft --init-from checkpoints/latest.pt  # fine-tune from pretrain weights
 """
 
 import argparse
@@ -71,8 +72,18 @@ def lr_at(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_rati
 def validate_args(args, max_seq_len: int) -> None:
     """Raise ValueError on invalid arguments. Called before loading the dataset so
     bad values fail fast instead of after a multi-GB load (or mid-training)."""
+    if args.block_size <= 0:
+        raise ValueError(f"--block-size ({args.block_size}) must be > 0")
     if args.block_size > max_seq_len:
         raise ValueError(f"--block-size ({args.block_size}) exceeds max_seq_len ({max_seq_len})")
+    if args.batch_size <= 0:
+        raise ValueError(f"--batch-size ({args.batch_size}) must be > 0")
+    if args.eval_batches <= 0:
+        raise ValueError(f"--eval-batches ({args.eval_batches}) must be > 0")
+    if args.lr <= 0:
+        raise ValueError(f"--lr ({args.lr}) must be > 0")
+    if args.warmup_steps < 0:
+        raise ValueError(f"--warmup-steps ({args.warmup_steps}) must be >= 0")
     for name, value in [
         ("--eval-every", args.eval_every),
         ("--save-every", args.save_every),
@@ -193,6 +204,13 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", default="checkpoints/latest.pt")
     parser.add_argument("--resume", action="store_true", help="continue from --checkpoint")
+    parser.add_argument(
+        "--init-from",
+        default=None,
+        metavar="CKPT",
+        help="load only model weights from CKPT (fresh optimizer, step=0, fresh LR schedule); "
+        "the standard way to fine-tune a pretrained model — mutually exclusive with --resume",
+    )
     parser.add_argument("--max-steps", type=int, default=5000, help="ignored when --epoch is set")
     parser.add_argument(
         "--epoch",
@@ -235,6 +253,9 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=500, help="run validation every N steps")
     parser.add_argument("--eval-batches", type=int, default=20, help="number of batches per validation run")
     args = parser.parse_args()
+
+    if args.resume and args.init_from:
+        parser.error("--resume and --init-from are mutually exclusive")
 
     # Resolve per-type defaults: --data and --lr depend on the training type.
     if args.data is None:
@@ -279,12 +300,16 @@ def main() -> None:
         skipped = f", {stats['skipped_long']} skipped (too long)" if stats["skipped_long"] else ""
         log(f"SFT dataset: kept {stats['kept']}/{stats['total']} samples{skipped}")
         data = None
+        # Throughput counts real tokens: SFT rows are padded to block_size, so
+        # use the mean real length instead of block_size (review L6).
+        tokens_per_sample = stats["mean_tokens"]
     else:
         # Raw uint16 binary produced by prepare_data.py. Vocab is 4096 (< 2^16), so
         # token IDs fit in int32 — halves dataset RAM vs int64.
         data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int32))
         assert data.numel() > args.block_size + 1, "dataset too small for block_size"
         sft_inputs = sft_labels = None
+        tokens_per_sample = args.block_size
 
     # Optional validation set; skipped when the file does not exist.
     # pretrain validates on a uint16 binary; sft validates on a chat JSONL
@@ -335,6 +360,11 @@ def main() -> None:
                 "nothing to train. Pass a larger --max-steps or --epoch."
             )
             return
+    elif args.init_from:
+        # Fine-tuning path: load weights only, fresh optimizer/schedule/step/RNG.
+        model, _ = load_checkpoint(args.init_from, device)
+        start_step = 0
+        log(f"init from {args.init_from} (fresh optimizer/schedule)")
     else:
         model = MiniLLM(MiniLLMConfig()).to(device)
         start_step = 0
@@ -353,6 +383,7 @@ def main() -> None:
     )
     if args.resume:
         optimizer.load_state_dict(ckpt["optimizer"])
+    # --init-from deliberately skips this: fresh AdamW moments for fine-tuning.
 
     # bf16 autocast: master weights stay fp32, compute runs in bf16
     autocast_dtype = torch.bfloat16 if args.dtype == "bf16" else None
@@ -422,7 +453,7 @@ def main() -> None:
             window_loss += mean_loss
             window_steps += 1
             n_done = step - start_step + 1
-            tok_s = n_done * args.accumulation_steps * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
+            tok_s = n_done * args.accumulation_steps * args.batch_size * tokens_per_sample / max(time.time() - t0, 1e-9)
             pbar.set_postfix(loss=f"{window_loss / window_steps:.4f}", lr=f"{lr:.2e}", tok_s=f"{tok_s:.0f}")
             if window_steps == args.log_interval:
                 log(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")

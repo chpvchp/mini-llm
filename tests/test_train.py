@@ -1,8 +1,8 @@
 """Regression tests for train.py.
 
 Guards the checkpoint contract (issue #3: best_val + RNG persistence), the LR
-schedule, gradient accumulation (issue #5), int32 dataset handling (issue #6),
-and fail-fast argument validation.
+schedule, gradient accumulation (issue #5), the SFT step (train_step_sft),
+int32 dataset handling (issue #6), and fail-fast argument validation.
 """
 
 import subprocess
@@ -15,12 +15,14 @@ import pytest
 import torch
 
 from model import MiniLLM
+from sft_data import get_sft_batch
 from train import (
     get_batch,
     load_checkpoint,
     lr_at,
     save_checkpoint,
     train_step,
+    train_step_sft,
     validate_args,
 )
 
@@ -132,6 +134,83 @@ class TestCheckpoint:
         )
         assert result.returncode == 0, result.stderr
         assert "Saved checkpoint" in result.stdout + result.stderr
+
+    def test_init_from_loads_weights_but_fresh_optimizer(self, tmp_path, small_config):
+        # --init-from: load weights from a checkpoint, but start_step=0 and fresh AdamW.
+        repo_root = Path(__file__).resolve().parents[1]
+        data = tmp_path / "synthetic.bin"
+        rng = np.random.default_rng(0)
+        rng.integers(0, small_config.vocab_size, size=4096, dtype=np.uint16).tofile(data)
+
+        ckpt_path = tmp_path / "pretrain.pt"
+        model, _ = _make_model_optimizer(small_config)
+        decay, no_decay = [], []
+        for _, param in model.named_parameters():
+            (decay if param.ndim >= 2 else no_decay).append(param)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay, "weight_decay": 0.1},
+                {"params": no_decay, "weight_decay": 0.0},
+            ],
+            lr=3e-4,
+            betas=(0.9, 0.95),
+        )
+        save_checkpoint(model, optimizer, step=42, path=ckpt_path, best_val=0.5)
+
+        new_ckpt_path = tmp_path / "new_latest.pt"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--data", str(data),
+                "--init-from", str(ckpt_path),
+                "--checkpoint", str(new_ckpt_path),
+                "--max-steps", "2",
+                "--batch-size", "2",
+                "--block-size", "16",
+                "--eval-every", "1000",
+                "--save-every", "1000",
+                "--log-interval", "1",
+                "--device", "cpu",
+                "--dtype", "fp32",
+                "--val-data", str(tmp_path / "nonexistent.bin"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=repo_root,
+        )
+        assert result.returncode == 0, result.stderr
+        output = result.stdout + result.stderr
+        assert "init from" in output
+        # The new checkpoint must have step=2 (not 44), proving start_step=0
+        assert new_ckpt_path.exists()
+        new_model, new_ckpt = load_checkpoint(new_ckpt_path, torch.device("cpu"))
+        assert new_ckpt["step"] == 2
+        # Weights must have changed from the init checkpoint (2 training steps ran)
+        init_model, _ = load_checkpoint(ckpt_path, torch.device("cpu"))
+        assert any(
+            not torch.equal(p1, p2)
+            for p1, p2 in zip(init_model.parameters(), new_model.parameters())
+        )
+
+    def test_resume_and_init_from_are_mutually_exclusive(self, tmp_path):
+        repo_root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--resume",
+                "--init-from", "dummy.pt",
+                "--max-steps", "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=repo_root,
+        )
+        assert result.returncode != 0
+        assert "mutually exclusive" in result.stderr
 
     @pytest.mark.parametrize(
         "max_steps,save_every,expected",
@@ -283,7 +362,7 @@ class TestTrainStep:
         n = 4
         model, optimizer = _make_model_optimizer(small_config)
         torch.manual_seed(42)
-        mean_loss = train_step(
+        train_step(
             model, optimizer, data,
             block_size=16, batch_size=4, accumulation_steps=n,
             grad_clip=1.0, device=cpu_device, autocast_dtype=None,
@@ -329,6 +408,102 @@ class TestTrainStep:
 
 
 # ---------------------------------------------------------------------------
+# train_step_sft (SFT step: padded rows, -100-masked labels)
+# ---------------------------------------------------------------------------
+
+
+def _make_sft_tensors(n_samples=8, block_size=16, vocab_size=64, seed=0):
+    """Synthetic padded SFT tensors: random token inputs; labels are valid
+    token ids where trainable and -100 (masked) elsewhere."""
+    gen = torch.Generator().manual_seed(seed)
+    inputs = torch.randint(0, vocab_size, (n_samples, block_size), generator=gen, dtype=torch.int32)
+    labels = inputs.clone()
+    mask = torch.randint(0, 2, (n_samples, block_size), generator=gen, dtype=torch.int32).bool()
+    labels[mask] = -100
+    return inputs, labels
+
+
+class TestTrainStepSft:
+    def test_accum1_matches_manual_baseline(self, small_config, cpu_device):
+        # One micro-batch: train_step_sft must equal a hand-written SFT step
+        inputs, labels = _make_sft_tensors()
+        model, optimizer = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        mean_loss = train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=4, accumulation_steps=1,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+
+        model_ref, opt_ref = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        x, y = get_sft_batch(inputs, labels, 4, cpu_device)
+        _, loss = model_ref(x, y)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model_ref.parameters(), 1.0)
+        opt_ref.step()
+        opt_ref.zero_grad(set_to_none=True)
+
+        for p1, p2 in zip(model.parameters(), model_ref.parameters()):
+            assert torch.equal(p1, p2)
+        assert 0.0 < mean_loss < 20.0
+
+    def test_accum_n_matches_manual_average_of_micro_batches(
+        self, small_config, cpu_device
+    ):
+        # N micro-batches with loss/N, one clip + one optimizer step
+        inputs, labels = _make_sft_tensors()
+        n = 4
+        model, optimizer = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=4, accumulation_steps=n,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+
+        model_ref, opt_ref = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        for _ in range(n):
+            x, y = get_sft_batch(inputs, labels, 4, cpu_device)
+            _, loss = model_ref(x, y)
+            (loss / n).backward()
+        torch.nn.utils.clip_grad_norm_(model_ref.parameters(), 1.0)
+        opt_ref.step()
+        opt_ref.zero_grad(set_to_none=True)
+
+        for p1, p2 in zip(model.parameters(), model_ref.parameters()):
+            assert torch.equal(p1, p2)
+
+    def test_gradients_are_cleared_after_step(self, small_config, cpu_device):
+        inputs, labels = _make_sft_tensors()
+        model, optimizer = _make_model_optimizer(small_config)
+        train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=2, accumulation_steps=2,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+        assert all(p.grad is None for p in model.parameters())
+
+    def test_mean_loss_is_reproducible_with_same_seed(
+        self, small_config, cpu_device
+    ):
+        inputs, labels = _make_sft_tensors()
+        losses = []
+        for _ in range(2):
+            model, optimizer = _make_model_optimizer(small_config)
+            torch.manual_seed(42)
+            losses.append(
+                train_step_sft(
+                    model, optimizer, inputs, labels,
+                    batch_size=4, accumulation_steps=2,
+                    grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+                )
+            )
+        assert losses[0] == losses[1]
+
+
+# ---------------------------------------------------------------------------
 # Argument validation (fail fast, before loading the dataset)
 # ---------------------------------------------------------------------------
 
@@ -336,10 +511,14 @@ class TestTrainStep:
 def _valid_args(**overrides):
     args = Namespace(
         block_size=512,
+        batch_size=8,
         eval_every=500,
+        eval_batches=20,
         save_every=1000,
         log_interval=50,
         accumulation_steps=1,
+        lr=3e-4,
+        warmup_steps=100,
     )
     for k, v in overrides.items():
         setattr(args, k, v)
@@ -360,3 +539,23 @@ class TestValidateArgs:
     def test_non_positive_intervals_raise(self, field):
         with pytest.raises(ValueError, match=field.replace("_", "-")):
             validate_args(_valid_args(**{field: 0}), max_seq_len=1024)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("batch_size", 0),
+            ("eval_batches", 0),
+            ("block_size", 0),
+            ("block_size", -16),
+            ("lr", 0.0),
+            ("lr", -1e-4),
+            ("warmup_steps", -1),
+        ],
+    )
+    def test_invalid_values_raise(self, field, value):
+        with pytest.raises(ValueError, match=field.replace("_", "-")):
+            validate_args(_valid_args(**{field: value}), max_seq_len=1024)
+
+    def test_zero_warmup_steps_is_allowed(self):
+        # 0 = no warmup (LR starts at peak) — a valid choice
+        validate_args(_valid_args(warmup_steps=0), max_seq_len=1024)  # must not raise

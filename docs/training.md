@@ -44,9 +44,11 @@ separator (the special tokens are the separators):
 ```
 
 There are no newlines between turns on purpose: the token right after an
-assistant `<|end|>` must be a trainable target (the next `<|user|>` or the final
-`<|eos|>`) so the model learns to stop. A structural newline there would be
-masked and break that signal.
+assistant `<|end|>` is never a trainable target — mid-conversation it is the
+next `<|user>`, which the model must not learn to emit — so a structural
+newline there would only add masked noise. What matters is the end: with no
+separator, the final `<|eos|>` sits directly after the last `<|end|>`, giving
+a clean "stop here" signal.
 
 **Loss mask.** Loss is computed only on assistant content, the `<|end|>` closing
 each assistant turn, and the final `<|eos|>`. Every other position is `-100`,
@@ -101,7 +103,9 @@ before each `optimizer.step()`, so the effective batch is `N × batch_size` with
 unchanged activation memory. The loss is scaled by `1/N` before `backward()`, so
 the update matches a single large batch; gradient clipping and the LR schedule
 still run once per optimizer step. The logged `loss` is the raw (unscaled)
-micro-batch loss; `tok_s` counts every micro-batch processed.
+micro-batch loss; `tok_s` counts every micro-batch processed (for SFT it uses
+the mean real tokens per sample from `load_sft_dataset`'s stats — padding is
+excluded, so the metric is not inflated).
 
 ## Gradient clipping
 
@@ -150,6 +154,20 @@ pre-interruption best (older checkpoints lack the key and restart best-model
 tracking). Without `--resume`, training starts from a freshly initialized model.
 If the checkpoint is already at or beyond `max_steps`, training warns and exits
 without overwriting the checkpoint.
+
+## Fine-tuning with --init-from
+
+```bash
+.venv/bin/python train.py --train-type sft --init-from checkpoints/latest.pt
+```
+
+`--init-from CKPT` loads **only the model weights** from CKPT and starts with a
+fresh optimizer (AdamW moments reset), step counter (`start_step=0`), LR schedule
+(fresh warmup + cosine), RNG state, and `best_val=None`. This is the standard
+workflow for fine-tuning a pretrained model: it avoids inheriting the old
+optimizer state and schedule that would make `--resume` continue the pretrain LR
+decay (e.g. starting at 10% peak instead of fresh warmup). The flag is mutually
+exclusive with `--resume`.
 
 ## bf16 autocast
 

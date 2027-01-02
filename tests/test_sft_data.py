@@ -23,6 +23,7 @@ from sft_data import (
     get_sft_batch,
     load_sft_dataset,
     render_chat,
+    render_chat_prompt,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -120,6 +121,50 @@ class TestRenderChatValidation:
 
 
 # ---------------------------------------------------------------------------
+# render_chat_prompt (generate.py --chat)
+# ---------------------------------------------------------------------------
+
+
+class TestRenderChatPrompt:
+    def test_single_user_turn_ends_at_assistant(self):
+        messages = [{"role": "user", "content": "hi"}]
+        assert render_chat_prompt(messages) == f"{BOS}{USER}hi{END}{ASSISTANT}"
+
+    def test_no_eos_appended(self):
+        # Unlike render_chat, the prompt must NOT end with <|eos|> — the model
+        # continues from the assistant role token.
+        messages = [{"role": "user", "content": "hi"}]
+        assert not render_chat_prompt(messages).endswith(EOS)
+
+    def test_multi_turn_history_with_system(self):
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        assert render_chat_prompt(messages) == (
+            f"{BOS}{SYSTEM}sys{END}{USER}u1{END}{ASSISTANT}a1{END}"
+            f"{USER}u2{END}{ASSISTANT}"
+        )
+
+    def test_last_must_be_user(self):
+        with pytest.raises(ValueError, match="user"):
+            render_chat_prompt([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ])
+
+    def test_empty_messages_raises(self):
+        with pytest.raises(ValueError, match="non-empty list"):
+            render_chat_prompt([])
+
+    def test_special_token_in_content_raises(self):
+        with pytest.raises(ValueError, match="special token"):
+            render_chat_prompt([{"role": "user", "content": f"what is {USER}?"}])
+
+
+# ---------------------------------------------------------------------------
 # load_sft_dataset
 # ---------------------------------------------------------------------------
 
@@ -138,11 +183,12 @@ class TestLoadSftDataset:
         assert labels.shape == (1, block_size)
         assert inputs.dtype == torch.int32
         assert labels.dtype == torch.int32
-        assert stats == {"total": 1, "kept": 1, "skipped_long": 0}
 
         # Real region = ids[:-1]; the rest is <|pad|> input / -100 label.
         ids = tokenizer.encode(render_chat(messages), add_special_tokens=False).ids
         n_real = len(ids) - 1
+        # Single kept sample: mean real tokens == its real length
+        assert stats == {"total": 1, "kept": 1, "skipped_long": 0, "mean_tokens": n_real}
         pad_id = tokenizer.token_to_id(PAD)
         assert inputs[0, :n_real].tolist() == ids[:-1]
         assert (inputs[0, n_real:] == pad_id).all()
@@ -251,7 +297,9 @@ class TestLoadSftDataset:
         ]
         path = _write_jsonl(tmp_path, [short, long])
         inputs, labels, stats = load_sft_dataset(path, tokenizer, 64)
-        assert stats == {"total": 2, "kept": 1, "skipped_long": 1}
+        assert stats["total"] == 2
+        assert stats["kept"] == 1
+        assert stats["skipped_long"] == 1
         assert inputs.shape == (1, 64)
 
     def test_all_too_long_raises(self, tokenizer, tmp_path):

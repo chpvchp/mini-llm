@@ -9,11 +9,11 @@ the separators themselves):
     <|bos|><|system|>{sys}<|end|><|user|>{u1}<|end|><|assistant|>{a1}<|end|><|eos|>
 
 Why no newlines between turns: the token immediately after an assistant
-``<|end|>`` must be a *trainable* target so the model learns what follows a
-finished reply (the next ``<|user|>`` mid-conversation, or ``<|eos|>`` at the
-end). With a structural ``\\n`` there, that token would be masked and the model
-would never learn to emit the final ``<|eos|>`` to stop. Concatenating keeps
-the mask unambiguous.
+``<|end|>`` is never a *trainable* target — mid-conversation it is the next
+``<|user|``, which the model must not learn to emit — so a structural ``\\n``
+there would only add masked noise. What matters is the end of the
+conversation: with no separator, the final ``<|eos|>`` sits directly after the
+last ``<|end|>``, giving the model a clean, direct "stop here" signal.
 
 Loss masking: loss is computed only on assistant content, the ``<|end|>`` that
 closes each assistant turn, and the final ``<|eos|>``. Every other position is
@@ -43,13 +43,12 @@ _VALID_ROLES = ("system", "user", "assistant")
 _FORBIDDEN = (BOS, EOS, SYSTEM, USER, ASSISTANT, END, PAD, UNK)
 
 
-def render_chat(messages: list[dict]) -> str:
-    """Render a chat-completion ``messages`` list into the template string.
+def _validate_messages(messages: list[dict], last_role: str) -> None:
+    """Shared validation for ``render_chat`` / ``render_chat_prompt``.
 
-    Raises ``ValueError`` on any structure that would break the turn structure
-    or the loss mask: non-list/empty messages, missing/invalid role, empty
-    content, a special token embedded in content, or a last message that is not
-    ``assistant``.
+    Raises ``ValueError`` on any structure that would break the turn structure:
+    non-list/empty messages, missing/invalid role, empty content, a special
+    token embedded in content, or a last message that is not ``last_role``.
     """
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
@@ -69,13 +68,39 @@ def render_chat(messages: list[dict]) -> str:
                 raise ValueError(
                     f"message {i}: 'content' must not contain the special token {tok!r}"
                 )
-    if messages[-1]["role"] != "assistant":
-        raise ValueError("the last message must have role 'assistant'")
+    if messages[-1]["role"] != last_role:
+        raise ValueError(f"the last message must have role {last_role!r}")
 
+
+def render_chat(messages: list[dict]) -> str:
+    """Render a chat-completion ``messages`` list into the template string.
+
+    Raises ``ValueError`` on any structure that would break the turn structure
+    or the loss mask: non-list/empty messages, missing/invalid role, empty
+    content, a special token embedded in content, or a last message that is not
+    ``assistant``.
+    """
+    _validate_messages(messages, "assistant")
     parts = [BOS]
     for msg in messages:
         parts.append(f"{_ROLE_TOKEN[msg['role']]}{msg['content']}{END}")
     parts.append(EOS)
+    return "".join(parts)
+
+
+def render_chat_prompt(messages: list[dict]) -> str:
+    """Render a chat history into the template string, ending at the assistant
+    role token — a prompt for the model to continue (used by ``generate.py --chat``).
+
+    Unlike ``render_chat`` no ``<|eos|>`` is appended, and the last message must
+    have role ``user`` (the prompt the model should answer). Raises ``ValueError``
+    on the same invalid structures as ``render_chat``.
+    """
+    _validate_messages(messages, "user")
+    parts = [BOS]
+    for msg in messages:
+        parts.append(f"{_ROLE_TOKEN[msg['role']]}{msg['content']}{END}")
+    parts.append(ASSISTANT)
     return "".join(parts)
 
 
@@ -159,7 +184,8 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
     Returns ``(inputs, labels, stats)`` where ``inputs`` and ``labels`` are
     ``int32`` tensors of shape ``(N, block_size)``. ``labels`` holds ``-100`` at
     every position that is not a trainable target (see ``_target_mask``).
-    ``stats`` reports ``total``, ``kept``, and ``skipped_long`` counts.
+    ``stats`` reports ``total``, ``kept``, and ``skipped_long`` counts, plus
+    ``mean_tokens`` (mean real tokens per kept sample, padding excluded).
 
     Samples whose token sequence does not fit (``len(ids) > block_size + 1``,
     since the input is ``ids[:-1]``) are skipped and counted in ``stats``.
@@ -177,6 +203,7 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
 
     inputs_rows: list[list[int]] = []
     labels_rows: list[list[int]] = []
+    total_real_tokens = 0
     skipped_long = 0
 
     for messages in samples:
@@ -188,6 +215,7 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
 
         is_target = _target_mask(ids, tokenizer)
         input_ids = ids[:-1]
+        total_real_tokens += len(input_ids)
         labels = [
             t if is_target[i + 1] else -100 for i, t in enumerate(ids[1:])
         ]
@@ -212,6 +240,9 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
         "total": len(samples),
         "kept": len(inputs_rows),
         "skipped_long": skipped_long,
+        # Mean real (non-pad) tokens per kept sample — train.py uses it for the
+        # SFT throughput metric so padding does not inflate tok_s.
+        "mean_tokens": total_real_tokens / len(inputs_rows),
     }
     return inputs, labels, stats
 

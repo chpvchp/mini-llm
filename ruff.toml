@@ -1,0 +1,17 @@
+# Ruff configuration (review L4).
+#
+# Enforced: the classic ruff core — pycodestyle correctness subset (E4/E7/E9),
+# pyflakes (F). Everything else is intentionally NOT enforced:
+#
+# - I (isort):    import order is not strictly enforced across the repo.
+# - PLR0402:      the repo uses the conventional `import torch.nn as nn` alias.
+# - TRY004:       sft_data raises ValueError for invalid message structure — a
+#                 deliberate, tested API contract (TypeError would break callers).
+# - PLW1510:      tests intentionally inspect subprocess returncode (some runs
+#                 expect non-zero exits), so `check=` must not be forced.
+# - RUF007/RUF059: zip(x, x[1:]) and partial tuple unpacks are kept as-is.
+#
+# Run locally: .venv/bin/python -m ruff check .
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
