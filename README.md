@@ -127,7 +127,10 @@ and renders each conversation into the chat template
 `<|bos|><|system|>…<|end|><|user|>…<|end|><|assistant|>…<|end|><|eos|>`. Loss is
 computed only on assistant content, the `<|end|>` closing each assistant turn,
 and the final `<|eos|>`; everything else is masked. The default learning rate
-drops to `2e-5` for SFT (vs `3e-4` for pretrain). See
+drops to `2e-5` for SFT (vs `3e-4` for pretrain). To fine-tune a pretrained model,
+pass `--init-from checkpoints/latest.pt` — this loads only the weights and starts
+with a fresh optimizer, step counter, and LR schedule (the standard workflow;
+`--resume` would continue the old schedule). See
 [docs/training.md](docs/training.md#sft) for details.
 
 ### 3. Generate
@@ -180,7 +183,8 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--data` | `data/train_ids.bin` (pretrain) / `data/sft.jsonl` (sft) | uint16 token-ID binary for pretrain; chat JSONL/JSON for sft |
 | `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer used to encode sft data (ignored for pretrain) |
 | `--checkpoint` | `checkpoints/latest.pt` | Checkpoint path |
-| `--resume` | off | Continue training from `--checkpoint` |
+| `--resume` | off | Continue training from `--checkpoint` (restores optimizer, step, RNG) |
+| `--init-from` | — | Load only weights from CKPT; fresh optimizer/step/schedule (fine-tuning workflow) |
 | `--max-steps` | `5000` | Total steps (ignored when `--epoch` is set) |
 | `--epoch` | — | Train for N epochs; derives total steps, overrides `--max-steps` |
 | `--batch-size` | `8` | Sequences per step |
