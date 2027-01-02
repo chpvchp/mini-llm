@@ -37,7 +37,7 @@ def main() -> None:
         raise FileNotFoundError(f"no .txt files found in {data_dir}")
 
     # 2. Byte-level BPE
-    tokenizer = Tokenizer(BPE(unk_token="<unk>"))
+    tokenizer = Tokenizer(BPE(unk_token="<|unk|>"))
     tokenizer.pre_tokenizer = ByteLevel(add_prefix_space=False)
     tokenizer.decoder = ByteLevelDecoder()
 
@@ -57,6 +57,7 @@ def main() -> None:
             "<|assistant|>",
             "<|end|>",
         ],
+        initial_alphabet=ByteLevel.alphabet(),
     )
 
     # 4. Train directly on the .txt files
