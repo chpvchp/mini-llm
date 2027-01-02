@@ -186,6 +186,14 @@ Autoregressive sampling loop:
   window stays consistent. Only the last position's logits are kept.
 - When the context would exceed `max_seq_len`, the oldest cached entries are
   dropped (window roll), matching the previous crop-and-recompute behavior.
+- **Repetition penalties** (`frequency_penalty` / `presence_penalty`, default
+  `0.0` = off): subtract `penalty × count` (frequency — scales with how often
+  a token was generated) or a flat `penalty` (presence — once per token seen
+  at least once) from the **raw logits, before** temperature scaling and
+  top-k filtering, so greedy decoding is affected too. Counts track only the
+  tokens generated so far — the prompt is never penalized. Negative values
+  encourage repetition; with both at `0.0` the penalty path is skipped
+  entirely and output is bitwise identical to the default.
 - `temperature == 0.0` → greedy (`argmax`); otherwise logits are divided by the
   temperature, optionally filtered to top-k, and sampled with
   `torch.multinomial`.

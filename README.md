@@ -260,7 +260,7 @@ What the suite guards:
 
 - `tests/test_model.py` — forward/loss contract, KV-cache decoding equivalence
   (greedy, sampling, batched, rolling window, chunked decoding incl. a chunk
-  that fills `max_seq_len`), `generate()` parameter validation, weight tying,
+  that fills `max_seq_len`), `generate()` parameter validation, repetition penalties, weight tying,
   RoPE buffer/checkpoint invariants, and unit tests for RMSNorm / RoPE / SwiGLU.
 - `tests/test_train.py` — checkpoint save/load roundtrip (weights, config,
   step, `best_val`, RNG state), legacy-checkpoint compatibility, the LR
@@ -275,8 +275,8 @@ What the suite guards:
   JSONL/JSON-array loading, padding, long-sample skipping, and the batching
   contract.
 - `tests/test_generate.py` — `--chat` end-to-end smoke (renders the chat
-  template, prints only the continuation) and parser validation (`--system`
-  requires `--chat`; `--max-new-tokens` must be > 0).
+  template, prints only the continuation), a penalty-flags smoke test, and
+  parser validation (`--system` requires `--chat`; `--max-new-tokens` must be > 0).
 
 CI (`.github/workflows/tests.yml`) runs the suite on every push and pull
 request to `main`, on CPU-only torch wheels.
