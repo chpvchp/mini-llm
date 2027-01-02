@@ -59,6 +59,16 @@ def load_checkpoint(path, device):
     return model, ckpt
 
 
+def load_checkpoint_config(path):
+    """Read just the config from a checkpoint (weights_only=True, on CPU).
+
+    Used to validate --block-size against the architecture the checkpoint
+    actually encodes, instead of the default MiniLLMConfig.
+    """
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    return MiniLLMConfig(**ckpt["config"])
+
+
 def lr_at(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_ratio: float = 0.1) -> float:
     """Linear warmup followed by cosine decay to min_ratio * peak_lr."""
     if step < warmup_steps:
@@ -263,10 +273,16 @@ def main() -> None:
     if args.lr is None:
         args.lr = 2e-5 if args.train_type == "sft" else 3e-4
 
-    # Fail fast on invalid arguments, before loading the (potentially multi-GB) dataset
-    cfg = MiniLLMConfig()
+    # Fail fast on invalid arguments, before loading the (potentially multi-GB) dataset.
+    # --resume/--init-from rebuild the model from the checkpoint's config, so
+    # --block-size must be validated against that max_seq_len, not the defaults.
+    if args.resume or args.init_from:
+        ckpt_path = args.checkpoint if args.resume else args.init_from
+        max_seq_len = load_checkpoint_config(ckpt_path).max_seq_len
+    else:
+        max_seq_len = MiniLLMConfig().max_seq_len
     try:
-        validate_args(args, cfg.max_seq_len)
+        validate_args(args, max_seq_len)
     except ValueError as e:
         parser.error(str(e))
 

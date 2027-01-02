@@ -39,6 +39,11 @@ def main() -> None:
     if args.system is not None and not args.chat:
         parser.error("--system requires --chat")
 
+    if args.max_new_tokens <= 0:
+        # A non-positive value would silently return the prompt unchanged
+        # (range(-5) is empty), which reads as a broken model
+        parser.error("--max-new-tokens must be > 0")
+
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model, _ = load_checkpoint(args.checkpoint, device)
     tokenizer = Tokenizer.from_file(args.tokenizer)
