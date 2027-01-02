@@ -413,10 +413,14 @@ class TestTrainStep:
 def _valid_args(**overrides):
     args = Namespace(
         block_size=512,
+        batch_size=8,
         eval_every=500,
+        eval_batches=20,
         save_every=1000,
         log_interval=50,
         accumulation_steps=1,
+        lr=3e-4,
+        warmup_steps=100,
     )
     for k, v in overrides.items():
         setattr(args, k, v)
@@ -437,3 +441,23 @@ class TestValidateArgs:
     def test_non_positive_intervals_raise(self, field):
         with pytest.raises(ValueError, match=field.replace("_", "-")):
             validate_args(_valid_args(**{field: 0}), max_seq_len=1024)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("batch_size", 0),
+            ("eval_batches", 0),
+            ("block_size", 0),
+            ("block_size", -16),
+            ("lr", 0.0),
+            ("lr", -1e-4),
+            ("warmup_steps", -1),
+        ],
+    )
+    def test_invalid_values_raise(self, field, value):
+        with pytest.raises(ValueError, match=field.replace("_", "-")):
+            validate_args(_valid_args(**{field: value}), max_seq_len=1024)
+
+    def test_zero_warmup_steps_is_allowed(self):
+        # 0 = no warmup (LR starts at peak) — a valid choice
+        validate_args(_valid_args(warmup_steps=0), max_seq_len=1024)  # must not raise

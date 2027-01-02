@@ -136,7 +136,12 @@ with a fresh optimizer, step counter, and LR schedule (the standard workflow;
 ### 3. Generate
 
 ```bash
+# raw prompt (pretrain checkpoints)
 .venv/bin/python generate.py --prompt "Xin chào" --max-new-tokens 120
+
+# chat mode (SFT checkpoints): renders the prompt through the chat template
+# and prints only the model's reply
+.venv/bin/python generate.py --chat --prompt "Xin chào" --system "Bạn là trợ lý"
 ```
 
 ## Sample output
@@ -210,6 +215,8 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--checkpoint` | `checkpoints/latest.pt` | Checkpoint to load |
 | `--tokenizer` | `tokenizer_model/tokenizer.json` | Tokenizer to use |
 | `--prompt` | `Xin chào` | Prompt text |
+| `--chat` | off | Render the prompt through the SFT chat template (use with an SFT checkpoint); prints only the continuation |
+| `--system` | — | Optional system message for `--chat` (requires `--chat`) |
 | `--max-new-tokens` | `100` | Maximum tokens to generate |
 | `--temperature` | `1.0` | Sampling temperature (`0` = greedy; must be ≥ 0) |
 | `--top-k` | — | Restrict sampling to top-k tokens (must be > 0) |

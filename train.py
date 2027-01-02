@@ -72,8 +72,18 @@ def lr_at(step: int, warmup_steps: int, max_steps: int, peak_lr: float, min_rati
 def validate_args(args, max_seq_len: int) -> None:
     """Raise ValueError on invalid arguments. Called before loading the dataset so
     bad values fail fast instead of after a multi-GB load (or mid-training)."""
+    if args.block_size <= 0:
+        raise ValueError(f"--block-size ({args.block_size}) must be > 0")
     if args.block_size > max_seq_len:
         raise ValueError(f"--block-size ({args.block_size}) exceeds max_seq_len ({max_seq_len})")
+    if args.batch_size <= 0:
+        raise ValueError(f"--batch-size ({args.batch_size}) must be > 0")
+    if args.eval_batches <= 0:
+        raise ValueError(f"--eval-batches ({args.eval_batches}) must be > 0")
+    if args.lr <= 0:
+        raise ValueError(f"--lr ({args.lr}) must be > 0")
+    if args.warmup_steps < 0:
+        raise ValueError(f"--warmup-steps ({args.warmup_steps}) must be >= 0")
     for name, value in [
         ("--eval-every", args.eval_every),
         ("--save-every", args.save_every),

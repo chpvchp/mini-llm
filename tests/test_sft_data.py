@@ -23,6 +23,7 @@ from sft_data import (
     get_sft_batch,
     load_sft_dataset,
     render_chat,
+    render_chat_prompt,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +118,50 @@ class TestRenderChatValidation:
     def test_message_not_dict_raises(self):
         with pytest.raises(ValueError, match="must be a dict"):
             render_chat(["not a dict", {"role": "assistant", "content": "x"}])
+
+
+# ---------------------------------------------------------------------------
+# render_chat_prompt (generate.py --chat)
+# ---------------------------------------------------------------------------
+
+
+class TestRenderChatPrompt:
+    def test_single_user_turn_ends_at_assistant(self):
+        messages = [{"role": "user", "content": "hi"}]
+        assert render_chat_prompt(messages) == f"{BOS}{USER}hi{END}{ASSISTANT}"
+
+    def test_no_eos_appended(self):
+        # Unlike render_chat, the prompt must NOT end with <|eos|> — the model
+        # continues from the assistant role token.
+        messages = [{"role": "user", "content": "hi"}]
+        assert not render_chat_prompt(messages).endswith(EOS)
+
+    def test_multi_turn_history_with_system(self):
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        assert render_chat_prompt(messages) == (
+            f"{BOS}{SYSTEM}sys{END}{USER}u1{END}{ASSISTANT}a1{END}"
+            f"{USER}u2{END}{ASSISTANT}"
+        )
+
+    def test_last_must_be_user(self):
+        with pytest.raises(ValueError, match="user"):
+            render_chat_prompt([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+            ])
+
+    def test_empty_messages_raises(self):
+        with pytest.raises(ValueError, match="non-empty list"):
+            render_chat_prompt([])
+
+    def test_special_token_in_content_raises(self):
+        with pytest.raises(ValueError, match="special token"):
+            render_chat_prompt([{"role": "user", "content": f"what is {USER}?"}])
 
 
 # ---------------------------------------------------------------------------
