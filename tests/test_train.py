@@ -19,6 +19,7 @@ from sft_data import get_sft_batch
 from train import (
     get_batch,
     load_checkpoint,
+    load_checkpoint_config,
     lr_at,
     save_checkpoint,
     train_step,
@@ -51,6 +52,14 @@ class TestCheckpoint:
         assert ckpt["config"] == small_config.__dict__
         assert ckpt["step"] == 42
         assert ckpt["best_val"] == 1.234
+
+    def test_load_checkpoint_config_reads_config(self, tmp_path, small_config):
+        # The resume/init-from validation path reads the config without
+        # rebuilding the model; it must round-trip the saved config exactly.
+        model, optimizer = _make_model_optimizer(small_config)
+        path = tmp_path / "ckpt.pt"
+        save_checkpoint(model, optimizer, step=0, path=path)
+        assert load_checkpoint_config(path) == small_config
 
     def test_rng_state_is_saved_and_restores_batch_stream(self, tmp_path, small_config):
         model, optimizer = _make_model_optimizer(small_config)
@@ -193,6 +202,34 @@ class TestCheckpoint:
             not torch.equal(p1, p2)
             for p1, p2 in zip(init_model.parameters(), new_model.parameters())
         )
+
+    def test_init_from_validates_block_size_against_checkpoint_config(
+        self, tmp_path, small_config
+    ):
+        # --init-from rebuilds the model from the checkpoint's config, so
+        # --block-size must be validated against that max_seq_len (32 here),
+        # not the default config's 1024. Before the fix, block_size=64 passed
+        # validation and training crashed with an AssertionError at step 1.
+        repo_root = Path(__file__).resolve().parents[1]
+        ckpt_path = tmp_path / "small.pt"
+        model, optimizer = _make_model_optimizer(small_config)
+        save_checkpoint(model, optimizer, step=0, path=ckpt_path)
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--init-from", str(ckpt_path),
+                "--block-size", "64",  # > small_config.max_seq_len (32), <= default 1024
+                "--device", "cpu",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=repo_root,
+        )
+        assert result.returncode != 0
+        assert "--block-size" in result.stderr
 
     def test_resume_and_init_from_are_mutually_exclusive(self, tmp_path):
         repo_root = Path(__file__).resolve().parents[1]

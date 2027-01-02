@@ -7,8 +7,8 @@ Pipeline: `prepare_data.py` → `train.py` → `generate.py` (run with `.venv/bi
 
 - Always use the repo venv: `.venv/bin/python` (Python 3.13, torch 2.16.0+cu132, tokenizers 0.23.3).
 - The RTX 4060 (8 GB) is usually ~6.7 GB occupied by the Strata inference server — GPU training OOMs; pass `--device cpu` to `train.py`/`generate.py` (4.07M-param model still runs ~2 it/s on 12 CPU cores). `train.py` warns when CUDA has <2 GB free VRAM.
-- Deps are pinned in `requirements.txt` (torch 2.16.0, tokenizers 0.23.3, numpy 2.6.0, tqdm 4.70.2); test-only deps in `requirements-dev.txt` (pytest, ruff). `.venv` already matches both.
-- Tests: `.venv/bin/python -m pytest` (102 tests, ~17 s on CPU; small config + synthetic data, never touches `data/`/`checkpoints/`). CI (`.github/workflows/tests.yml`) runs ruff + the suite on every push/PR to `main` with CPU-only torch wheels. Quick smoke check instead of the full suite:
+- Deps are pinned in `requirements.txt` (torch 2.16.0, tokenizers 0.23.3, numpy 2.6.0, tqdm 4.70.2); dev/test deps in `requirements-dev.txt` (pytest, ruff). `.venv` already matches both.
+- Tests: `.venv/bin/python -m pytest` (106 tests, ~18 s on CPU; small config + synthetic data, never touches `data/`/`checkpoints/`). CI (`.github/workflows/tests.yml`) runs ruff + the suite on every push/PR to `main` with CPU-only torch wheels. Quick smoke check instead of the full suite:
   `.venv/bin/python -c "import torch; from config_model import MiniLLMConfig; from model import MiniLLM; m=MiniLLM(MiniLLMConfig()); ids=torch.randint(0,4096,(2,16)); _,loss=m(ids,ids); print(loss.item())"`
 
 ## Structure & gotchas

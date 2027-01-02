@@ -70,3 +70,23 @@ class TestGenerateChat:
         )
         assert result.returncode != 0
         assert "--system requires --chat" in result.stderr
+
+
+class TestGenerateArgValidation:
+    def test_non_positive_max_new_tokens_errors(self):
+        # A negative value used to produce an empty range() — generate()
+        # silently returned the prompt unchanged, reading as a broken model.
+        # The parser must reject it before any model loading.
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "generate.py"),
+                "--max-new-tokens", "-5",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=REPO_ROOT,
+        )
+        assert result.returncode != 0
+        assert "--max-new-tokens" in result.stderr

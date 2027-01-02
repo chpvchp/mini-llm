@@ -293,7 +293,13 @@ class MiniLLM(nn.Module):
         past_len = cache[0][0].shape[2] if cache else 0
         if past_len + T > self.config.max_seq_len:
             keep = self.config.max_seq_len - T  # T <= max_seq_len is asserted above
-            cache = [(k[:, :, -keep:, :], v[:, :, -keep:, :]) for (k, v) in cache]
+            if keep == 0:
+                # T == max_seq_len: the new tokens fill the whole window, so
+                # the entire cache is dropped. (A `-0:` slice would keep
+                # everything and overflow the RoPE table.)
+                cache = None
+            else:
+                cache = [(k[:, :, -keep:, :], v[:, :, -keep:, :]) for (k, v) in cache]
             past_len = keep
         L = past_len + T  # total context length, <= max_seq_len
 
