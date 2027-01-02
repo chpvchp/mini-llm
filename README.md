@@ -222,6 +222,8 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--max-new-tokens` | `100` | Maximum tokens to generate (must be > 0) |
 | `--temperature` | `1.0` | Sampling temperature (`0` = greedy; must be ≥ 0) |
 | `--top-k` | — | Restrict sampling to top-k tokens (must be > 0) |
+| `--frequency-penalty` | `0.0` | Subtract `penalty × count` from the logits of tokens generated so far (anti-repetition; `0` = off) |
+| `--presence-penalty` | `0.0` | Subtract `penalty` from the logits of tokens generated at least once (anti-repetition; `0` = off) |
 | `--device` | auto | e.g. `cuda` / `cpu` |
 
 ### `information_model.py`

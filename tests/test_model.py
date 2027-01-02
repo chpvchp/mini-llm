@@ -1,14 +1,22 @@
 """Regression tests for model.py.
 
 Guards the KV-cache decoding (issue #4), generate() parameter validation
-(issue #7), and the core model invariants (shapes, weight tying, RoPE buffers).
+(issue #7), the repetition penalties, and the core model invariants (shapes,
+weight tying, RoPE buffers).
 """
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from model import MiniLLM, RMSNorm, RotaryEmbedding, SwiGLU, apply_rope
+from model import (
+    MiniLLM,
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLU,
+    _apply_repetition_penalties,
+    apply_rope,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +223,103 @@ class TestGenerateValidation:
         ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
         small_model.generate(ids, max_new_tokens=5, temperature=0.0)
         assert small_model.training is True
+
+
+# ---------------------------------------------------------------------------
+# generate() repetition penalties
+# ---------------------------------------------------------------------------
+
+
+class TestRepetitionPenalties:
+    """Behavioral tests: penalties count only the tokens generated so far."""
+
+    def test_zero_penalty_is_bitwise_noop(self, small_model):
+        # Explicit 0.0 penalties must take the exact same code path as the
+        # defaults (counts stays None), so the output is bitwise identical.
+        ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
+        torch.manual_seed(0)
+        baseline = small_model.generate(ids, max_new_tokens=6, temperature=0.8)
+        torch.manual_seed(0)
+        explicit = small_model.generate(
+            ids,
+            max_new_tokens=6,
+            temperature=0.8,
+            frequency_penalty=0.0,
+            presence_penalty=0.0,
+        )
+        assert torch.equal(baseline, explicit)
+
+    def test_presence_penalty_prevents_repetition(self, small_model):
+        # Greedy + a huge penalty: every token generated so far is pushed far
+        # below the unseen ones, so no generated token can repeat.
+        ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
+        out = small_model.generate(
+            ids, max_new_tokens=8, temperature=0.0, presence_penalty=1e4
+        )
+        generated = out[0, 4:].tolist()
+        assert len(set(generated)) == len(generated)
+
+    def test_frequency_penalty_prevents_repetition(self, small_model):
+        ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
+        out = small_model.generate(
+            ids, max_new_tokens=8, temperature=0.0, frequency_penalty=1e4
+        )
+        generated = out[0, 4:].tolist()
+        assert len(set(generated)) == len(generated)
+
+    def test_negative_penalties_are_accepted(self, small_model):
+        # Negative values encourage repetition (OpenAI allows -2.0..2.0); they
+        # must not raise.
+        ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
+        out = small_model.generate(
+            ids, max_new_tokens=3, frequency_penalty=-1.0, presence_penalty=-2.0
+        )
+        assert out.shape == (1, 7)
+
+    def test_both_penalties_combine(self, small_model):
+        ids = torch.randint(0, small_model.config.vocab_size, (1, 4))
+        out = small_model.generate(
+            ids, max_new_tokens=3, frequency_penalty=0.5, presence_penalty=0.5
+        )
+        assert out.shape == (1, 7)
+
+
+class TestRepetitionPenaltyFormula:
+    """Exact arithmetic of _apply_repetition_penalties (no sampling involved)."""
+
+    def test_frequency_scales_with_count(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        counts = torch.tensor([[0.0, 1.0, 2.0, 0.0]])
+        out = _apply_repetition_penalties(
+            logits, counts, frequency_penalty=0.5, presence_penalty=0.0
+        )
+        # count 1 -> -0.5, count 2 -> -1.0
+        assert torch.allclose(out, torch.tensor([[1.0, 1.5, 2.0, 4.0]]))
+
+    def test_presence_is_binary(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        counts = torch.tensor([[0.0, 1.0, 2.0, 0.0]])
+        out = _apply_repetition_penalties(
+            logits, counts, frequency_penalty=0.0, presence_penalty=0.5
+        )
+        # seen at least once -> flat -0.5, regardless of the count (1 vs 2)
+        assert torch.allclose(out, torch.tensor([[1.0, 1.5, 2.5, 4.0]]))
+
+    def test_both_penalties_apply_together(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        counts = torch.tensor([[0.0, 1.0, 2.0, 0.0]])
+        out = _apply_repetition_penalties(
+            logits, counts, frequency_penalty=0.5, presence_penalty=1.0
+        )
+        # frequency: [1, 2-0.5, 3-1.0, 4]; presence: -1.0 on the seen ones
+        assert torch.allclose(out, torch.tensor([[1.0, 0.5, 1.0, 4.0]]))
+
+    def test_none_counts_returns_logits_unchanged(self):
+        logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+        out = _apply_repetition_penalties(
+            logits, None, frequency_penalty=0.5, presence_penalty=0.5
+        )
+        assert out is logits
 
 
 # ---------------------------------------------------------------------------

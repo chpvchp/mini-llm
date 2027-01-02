@@ -3,6 +3,7 @@
 Usage:
     .venv/bin/python generate.py --prompt "Xin chào" --max-new-tokens 120
     .venv/bin/python generate.py --checkpoint checkpoints/latest.pt --temperature 0.8 --top-k 40
+    .venv/bin/python generate.py --prompt "Xin chào" --frequency-penalty 1.5 --presence-penalty 0.5
     .venv/bin/python generate.py --chat --prompt "Xin chào" --system "Bạn là trợ lý"  # SFT chat mode
 """
 
@@ -33,6 +34,20 @@ def main() -> None:
     parser.add_argument("--max-new-tokens", type=int, default=100)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--frequency-penalty",
+        type=float,
+        default=0.0,
+        help="subtract penalty x count from the logits of tokens generated so far "
+        "(anti-repetition; 0 = off, negative = encourage repetition)",
+    )
+    parser.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=0.0,
+        help="subtract penalty from the logits of tokens generated at least once "
+        "(anti-repetition; 0 = off, negative = encourage repetition)",
+    )
     parser.add_argument("--device", default=None, help="e.g. cuda / cpu (default: cuda if available)")
     args = parser.parse_args()
 
@@ -67,6 +82,8 @@ def main() -> None:
         temperature=args.temperature,
         top_k=args.top_k,
         eos_token_id=tokenizer.token_to_id("<|eos|>"),
+        frequency_penalty=args.frequency_penalty,
+        presence_penalty=args.presence_penalty,
     )
 
     continuation = tokenizer.decode(out_ids[0, len(prompt_ids) :].tolist())
