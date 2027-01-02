@@ -133,6 +133,77 @@ class TestCheckpoint:
         assert result.returncode == 0, result.stderr
         assert "Saved checkpoint" in result.stdout + result.stderr
 
+    def test_init_from_loads_weights_but_fresh_optimizer(self, tmp_path, small_config):
+        # --init-from: load weights from a checkpoint, but start_step=0 and fresh AdamW.
+        repo_root = Path(__file__).resolve().parents[1]
+        data = tmp_path / "synthetic.bin"
+        rng = np.random.default_rng(0)
+        rng.integers(0, small_config.vocab_size, size=4096, dtype=np.uint16).tofile(data)
+
+        ckpt_path = tmp_path / "pretrain.pt"
+        model, _ = _make_model_optimizer(small_config)
+        decay, no_decay = [], []
+        for _, param in model.named_parameters():
+            (decay if param.ndim >= 2 else no_decay).append(param)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay, "weight_decay": 0.1},
+                {"params": no_decay, "weight_decay": 0.0},
+            ],
+            lr=3e-4,
+            betas=(0.9, 0.95),
+        )
+        save_checkpoint(model, optimizer, step=42, path=ckpt_path, best_val=0.5)
+
+        new_ckpt_path = tmp_path / "new_latest.pt"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--data", str(data),
+                "--init-from", str(ckpt_path),
+                "--checkpoint", str(new_ckpt_path),
+                "--max-steps", "2",
+                "--batch-size", "2",
+                "--block-size", "16",
+                "--eval-every", "1000",
+                "--save-every", "1000",
+                "--log-interval", "1",
+                "--device", "cpu",
+                "--dtype", "fp32",
+                "--val-data", str(tmp_path / "nonexistent.bin"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=repo_root,
+        )
+        assert result.returncode == 0, result.stderr
+        output = result.stdout + result.stderr
+        assert "init from" in output
+        # The new checkpoint must have step=2 (not 44), proving start_step=0
+        assert new_ckpt_path.exists()
+        new_model, new_ckpt = load_checkpoint(new_ckpt_path, torch.device("cpu"))
+        assert new_ckpt["step"] == 2
+
+    def test_resume_and_init_from_are_mutually_exclusive(self, tmp_path):
+        repo_root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "train.py"),
+                "--resume",
+                "--init-from", "dummy.pt",
+                "--max-steps", "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=repo_root,
+        )
+        assert result.returncode != 0
+        assert "mutually exclusive" in result.stderr
+
     @pytest.mark.parametrize(
         "max_steps,save_every,expected",
         [

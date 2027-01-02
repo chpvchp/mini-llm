@@ -6,6 +6,7 @@ Usage:
     .venv/bin/python train.py --epoch 3                # epoch mode (overrides --max-steps)
     .venv/bin/python train.py --resume                 # continue from --checkpoint
     .venv/bin/python train.py --train-type sft         # SFT on data/sft.jsonl (chat JSONL)
+    .venv/bin/python train.py --train-type sft --init-from checkpoints/latest.pt  # fine-tune from pretrain weights
 """
 
 import argparse
@@ -193,6 +194,13 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", default="checkpoints/latest.pt")
     parser.add_argument("--resume", action="store_true", help="continue from --checkpoint")
+    parser.add_argument(
+        "--init-from",
+        default=None,
+        metavar="CKPT",
+        help="load only model weights from CKPT (fresh optimizer, step=0, fresh LR schedule); "
+        "the standard way to fine-tune a pretrained model — mutually exclusive with --resume",
+    )
     parser.add_argument("--max-steps", type=int, default=5000, help="ignored when --epoch is set")
     parser.add_argument(
         "--epoch",
@@ -235,6 +243,9 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=500, help="run validation every N steps")
     parser.add_argument("--eval-batches", type=int, default=20, help="number of batches per validation run")
     args = parser.parse_args()
+
+    if args.resume and args.init_from:
+        parser.error("--resume and --init-from are mutually exclusive")
 
     # Resolve per-type defaults: --data and --lr depend on the training type.
     if args.data is None:
@@ -335,6 +346,11 @@ def main() -> None:
                 "nothing to train. Pass a larger --max-steps or --epoch."
             )
             return
+    elif args.init_from:
+        # Fine-tuning path: load weights only, fresh optimizer/schedule/step/RNG.
+        model, _ = load_checkpoint(args.init_from, device)
+        start_step = 0
+        log(f"init from {args.init_from} (fresh optimizer/schedule)")
     else:
         model = MiniLLM(MiniLLMConfig()).to(device)
         start_step = 0
@@ -353,6 +369,7 @@ def main() -> None:
     )
     if args.resume:
         optimizer.load_state_dict(ckpt["optimizer"])
+    # --init-from deliberately skips this: fresh AdamW moments for fine-tuning.
 
     # bf16 autocast: master weights stay fp32, compute runs in bf16
     autocast_dtype = torch.bfloat16 if args.dtype == "bf16" else None

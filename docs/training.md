@@ -151,6 +151,20 @@ tracking). Without `--resume`, training starts from a freshly initialized model.
 If the checkpoint is already at or beyond `max_steps`, training warns and exits
 without overwriting the checkpoint.
 
+## Fine-tuning with --init-from
+
+```bash
+.venv/bin/python train.py --train-type sft --init-from checkpoints/latest.pt
+```
+
+`--init-from CKPT` loads **only the model weights** from CKPT and starts with a
+fresh optimizer (AdamW moments reset), step counter (`start_step=0`), LR schedule
+(fresh warmup + cosine), RNG state, and `best_val=None`. This is the standard
+workflow for fine-tuning a pretrained model: it avoids inheriting the old
+optimizer state and schedule that would make `--resume` continue the pretrain LR
+decay (e.g. starting at 10% peak instead of fresh warmup). The flag is mutually
+exclusive with `--resume`.
+
 ## bf16 autocast
 
 Training runs in bf16 by default (`--dtype bf16`): the forward pass is wrapped
