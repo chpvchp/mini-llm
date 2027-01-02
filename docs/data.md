@@ -129,6 +129,7 @@ Encoding is parallel (`--workers`, default 6):
 | `--workers` | `6` | Parallel encoding processes (`1` = sequential) |
 | `--split` | `train` | `train` or `both` |
 | `--ratio` | `0.95` | Train fraction when `--split both` |
+| `--tmp-dir` | — | Parent directory for the temporary part files (default: system temp dir; use when `/tmp` is a small tmpfs) |
 
 ## Corpus
 

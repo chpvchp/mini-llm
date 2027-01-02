@@ -167,7 +167,8 @@ logits, loss = model(input_ids, targets=None, past_key_values=None)
   one per layer). Pass a list to enable caching — it is filled/updated **in
   place**. Used by `generate()` to avoid re-running the full sequence; leave it
   `None` for training. When the context would exceed `max_seq_len`, the oldest
-  cached entries are dropped.
+  cached entries are dropped — a chunk that exactly fills `max_seq_len` drops
+  the entire cache.
 - Returns `(logits, loss)` where `loss` is the mean cross-entropy over all
   positions, or `None` when `targets` is not given.
 

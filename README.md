@@ -44,7 +44,8 @@ mini-llm/
 ├── docs/
 │   ├── architecture.md      # model internals
 │   ├── data.md              # tokenizer & data pipeline
-│   └── training.md          # training loop & hyperparameters
+│   ├── training.md          # training loop & hyperparameters
+│   └── reviews/             # historical code review reports
 ├── requirements.txt
 ├── requirements-dev.txt     # dev/test deps (pytest, ruff)
 ├── pytest.ini               # pytest config (pythonpath = repo root)
@@ -194,7 +195,7 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--max-steps` | `5000` | Total steps (ignored when `--epoch` is set) |
 | `--epoch` | — | Train for N epochs; derives total steps, overrides `--max-steps` |
 | `--batch-size` | `8` | Sequences per step |
-| `--block-size` | `512` | Sequence length per sample |
+| `--block-size` | `512` | Sequence length per sample (validated against the checkpoint's `max_seq_len` on `--resume`/`--init-from`) |
 | `--accumulation-steps` | `1` | Micro-batches per optimizer step (effective batch = N × batch-size, memory unchanged) |
 | `--lr` | `3e-4` (pretrain) / `2e-5` (sft) | Peak learning rate |
 | `--warmup-steps` | `100` | Linear warmup length |
@@ -218,7 +219,7 @@ Training loss over the same run (windowed average, logged every 100 steps):
 | `--prompt` | `Xin chào` | Prompt text |
 | `--chat` | off | Render the prompt through the SFT chat template (use with an SFT checkpoint); prints only the continuation |
 | `--system` | — | Optional system message for `--chat` (requires `--chat`) |
-| `--max-new-tokens` | `100` | Maximum tokens to generate |
+| `--max-new-tokens` | `100` | Maximum tokens to generate (must be > 0) |
 | `--temperature` | `1.0` | Sampling temperature (`0` = greedy; must be ≥ 0) |
 | `--top-k` | — | Restrict sampling to top-k tokens (must be > 0) |
 | `--device` | auto | e.g. `cuda` / `cpu` |
@@ -239,10 +240,12 @@ Training loss over the same run (windowed average, logged every 100 steps):
   binary format, and retraining the tokenizer
 - [docs/training.md](docs/training.md) — optimizer, LR schedule, checkpoint
   format, and resuming
+- [docs/reviews/](docs/reviews/) — dated code review reports, the evidence
+  trail behind the fix commits
 
 ## Testing
 
-The regression suite lives in `tests/` and runs on CPU in a few seconds — it
+The regression suite lives in `tests/` and runs on CPU in ~20 seconds — it
 uses a small model config and synthetic data, so it never touches `data/` or
 `checkpoints/`:
 
@@ -254,13 +257,14 @@ uses a small model config and synthetic data, so it never touches `data/` or
 What the suite guards:
 
 - `tests/test_model.py` — forward/loss contract, KV-cache decoding equivalence
-  (greedy, sampling, batched, rolling window), `generate()` parameter
-  validation, weight tying, RoPE buffer/checkpoint invariants, and unit tests
-  for RMSNorm / RoPE / SwiGLU.
+  (greedy, sampling, batched, rolling window, chunked decoding incl. a chunk
+  that fills `max_seq_len`), `generate()` parameter validation, weight tying,
+  RoPE buffer/checkpoint invariants, and unit tests for RMSNorm / RoPE / SwiGLU.
 - `tests/test_train.py` — checkpoint save/load roundtrip (weights, config,
   step, `best_val`, RNG state), legacy-checkpoint compatibility, the LR
   schedule, gradient accumulation (bitwise against a hand-written baseline),
-  int32 dataset → long target casting, and fail-fast argument validation.
+  int32 dataset → long target casting, fail-fast argument validation, and
+  `--resume`/`--init-from` block-size validation against the checkpoint config.
 - `tests/test_prepare_data.py` — `<|bos|>`-aligned byte-range splitting, the
   worker encoder (output identical to sequential encoding), and the
   tokenizer ↔ `config.vocab_size` sync.
@@ -268,6 +272,9 @@ What the suite guards:
   assistant content + the closing `<|end|>` + the final `<|eos|>` are trained),
   JSONL/JSON-array loading, padding, long-sample skipping, and the batching
   contract.
+- `tests/test_generate.py` — `--chat` end-to-end smoke (renders the chat
+  template, prints only the continuation) and parser validation (`--system`
+  requires `--chat`; `--max-new-tokens` must be > 0).
 
 CI (`.github/workflows/tests.yml`) runs the suite on every push and pull
 request to `main`, on CPU-only torch wheels.

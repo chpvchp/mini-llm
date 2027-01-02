@@ -134,7 +134,9 @@ Because the config is stored inside the checkpoint, `load_checkpoint()` can
 rebuild the exact architecture without any external arguments — this is how
 `generate.py` and `information_model.py` load models. It reads the file with
 `weights_only=True` (checkpoints hold only tensors/dicts/primitives, so this
-is safe and explicit).
+is safe and explicit). `load_checkpoint_config()` reads just the config the
+same way — `train.py` uses it to validate `--block-size` against the
+checkpoint's architecture when resuming or fine-tuning.
 
 > Note: RoPE cos/sin buffers are registered with `persistent=False`, so they
 > are recomputed on construction and never appear in the checkpoint.
@@ -153,7 +155,9 @@ restored too, so `best.pt` is only overwritten when the resumed run beats the
 pre-interruption best (older checkpoints lack the key and restart best-model
 tracking). Without `--resume`, training starts from a freshly initialized model.
 If the checkpoint is already at or beyond `max_steps`, training warns and exits
-without overwriting the checkpoint.
+without overwriting the checkpoint. `--block-size` is validated against the
+checkpoint's `max_seq_len` (not the default config) before training starts, so
+resuming into a smaller-context checkpoint fails fast with a clear error.
 
 ## Fine-tuning with --init-from
 
@@ -167,7 +171,8 @@ fresh optimizer (AdamW moments reset), step counter (`start_step=0`), LR schedul
 workflow for fine-tuning a pretrained model: it avoids inheriting the old
 optimizer state and schedule that would make `--resume` continue the pretrain LR
 decay (e.g. starting at 10% peak instead of fresh warmup). The flag is mutually
-exclusive with `--resume`.
+exclusive with `--resume`. As with `--resume`, `--block-size` is validated
+against the checkpoint's `max_seq_len` before training starts.
 
 ## bf16 autocast
 
