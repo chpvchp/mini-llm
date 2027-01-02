@@ -300,12 +300,16 @@ def main() -> None:
         skipped = f", {stats['skipped_long']} skipped (too long)" if stats["skipped_long"] else ""
         log(f"SFT dataset: kept {stats['kept']}/{stats['total']} samples{skipped}")
         data = None
+        # Throughput counts real tokens: SFT rows are padded to block_size, so
+        # use the mean real length instead of block_size (review L6).
+        tokens_per_sample = stats["mean_tokens"]
     else:
         # Raw uint16 binary produced by prepare_data.py. Vocab is 4096 (< 2^16), so
         # token IDs fit in int32 — halves dataset RAM vs int64.
         data = torch.from_numpy(np.fromfile(args.data, dtype=np.uint16).astype(np.int32))
         assert data.numel() > args.block_size + 1, "dataset too small for block_size"
         sft_inputs = sft_labels = None
+        tokens_per_sample = args.block_size
 
     # Optional validation set; skipped when the file does not exist.
     # pretrain validates on a uint16 binary; sft validates on a chat JSONL
@@ -449,7 +453,7 @@ def main() -> None:
             window_loss += mean_loss
             window_steps += 1
             n_done = step - start_step + 1
-            tok_s = n_done * args.accumulation_steps * args.batch_size * args.block_size / max(time.time() - t0, 1e-9)
+            tok_s = n_done * args.accumulation_steps * args.batch_size * tokens_per_sample / max(time.time() - t0, 1e-9)
             pbar.set_postfix(loss=f"{window_loss / window_steps:.4f}", lr=f"{lr:.2e}", tok_s=f"{tok_s:.0f}")
             if window_steps == args.log_interval:
                 log(f"step {done:>6} | loss {window_loss / window_steps:.4f} | lr {lr:.2e}")

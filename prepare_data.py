@@ -194,6 +194,12 @@ def main() -> None:
         default=0.95,
         help="train fraction of the corpus when --split both (ignored otherwise)",
     )
+    parser.add_argument(
+        "--tmp-dir",
+        default=None,
+        help="parent directory for the temporary part files (default: the system "
+        "temp dir; use this when /tmp is a small tmpfs and the corpus is large)",
+    )
     args = parser.parse_args()
 
     if args.workers < 1:
@@ -216,7 +222,11 @@ def main() -> None:
     tokenizer_path = str(Path(args.tokenizer).resolve())
 
     t0 = time.time()
-    tmp_dir = tempfile.mkdtemp(prefix="mini_llm_prepare_")
+    if args.tmp_dir:
+        Path(args.tmp_dir).mkdir(parents=True, exist_ok=True)
+    # mkdtemp creates its own subdirectory, so cleanup below only removes our
+    # parts — never the user-supplied --tmp-dir itself
+    tmp_dir = tempfile.mkdtemp(prefix="mini_llm_prepare_", dir=args.tmp_dir)
     try:
         # Split the corpus into <|bos|-aligned byte ranges; several ranges per
         # worker keep the progress bar updating smoothly on large corpora

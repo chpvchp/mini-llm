@@ -103,7 +103,9 @@ before each `optimizer.step()`, so the effective batch is `N × batch_size` with
 unchanged activation memory. The loss is scaled by `1/N` before `backward()`, so
 the update matches a single large batch; gradient clipping and the LR schedule
 still run once per optimizer step. The logged `loss` is the raw (unscaled)
-micro-batch loss; `tok_s` counts every micro-batch processed.
+micro-batch loss; `tok_s` counts every micro-batch processed (for SFT it uses
+the mean real tokens per sample from `load_sft_dataset`'s stats — padding is
+excluded, so the metric is not inflated).
 
 ## Gradient clipping
 

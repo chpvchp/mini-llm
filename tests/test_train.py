@@ -362,7 +362,7 @@ class TestTrainStep:
         n = 4
         model, optimizer = _make_model_optimizer(small_config)
         torch.manual_seed(42)
-        mean_loss = train_step(
+        train_step(
             model, optimizer, data,
             block_size=16, batch_size=4, accumulation_steps=n,
             grad_clip=1.0, device=cpu_device, autocast_dtype=None,
@@ -456,7 +456,7 @@ class TestTrainStepSft:
         n = 4
         model, optimizer = _make_model_optimizer(small_config)
         torch.manual_seed(42)
-        mean_loss = train_step_sft(
+        train_step_sft(
             model, optimizer, inputs, labels,
             batch_size=4, accumulation_steps=n,
             grad_clip=1.0, device=cpu_device, autocast_dtype=None,

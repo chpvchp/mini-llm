@@ -184,7 +184,8 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
     Returns ``(inputs, labels, stats)`` where ``inputs`` and ``labels`` are
     ``int32`` tensors of shape ``(N, block_size)``. ``labels`` holds ``-100`` at
     every position that is not a trainable target (see ``_target_mask``).
-    ``stats`` reports ``total``, ``kept``, and ``skipped_long`` counts.
+    ``stats`` reports ``total``, ``kept``, and ``skipped_long`` counts, plus
+    ``mean_tokens`` (mean real tokens per kept sample, padding excluded).
 
     Samples whose token sequence does not fit (``len(ids) > block_size + 1``,
     since the input is ``ids[:-1]``) are skipped and counted in ``stats``.
@@ -202,6 +203,7 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
 
     inputs_rows: list[list[int]] = []
     labels_rows: list[list[int]] = []
+    total_real_tokens = 0
     skipped_long = 0
 
     for messages in samples:
@@ -213,6 +215,7 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
 
         is_target = _target_mask(ids, tokenizer)
         input_ids = ids[:-1]
+        total_real_tokens += len(input_ids)
         labels = [
             t if is_target[i + 1] else -100 for i, t in enumerate(ids[1:])
         ]
@@ -237,6 +240,9 @@ def load_sft_dataset(path: str | Path, tokenizer, block_size: int):
         "total": len(samples),
         "kept": len(inputs_rows),
         "skipped_long": skipped_long,
+        # Mean real (non-pad) tokens per kept sample — train.py uses it for the
+        # SFT throughput metric so padding does not inflate tok_s.
+        "mean_tokens": total_real_tokens / len(inputs_rows),
     }
     return inputs, labels, stats
 
