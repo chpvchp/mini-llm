@@ -64,8 +64,8 @@ data/train_ids.bin   # uint16 token IDs, no header
 data/val_ids.bin     # optional, with --split both
 ```
 
-`data/` currently holds `train_ids.bin` (~836 MB, ~437M tokens) and
-`val_ids.bin` (~44 MB), regenerated from the 2 GB corpus with the commands
+`data/` currently holds `train_ids.bin` (~876 MB, ~437M tokens) and
+`val_ids.bin` (~46 MB), regenerated from the 2 GB corpus with the commands
 below. Both are gitignored — regenerate them any time.
 
 Load it with:

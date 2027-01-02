@@ -46,7 +46,7 @@ mini-llm/
 │   ├── data.md              # tokenizer & data pipeline
 │   └── training.md          # training loop & hyperparameters
 ├── requirements.txt
-├── requirements-dev.txt     # test-only deps (pytest)
+├── requirements-dev.txt     # dev/test deps (pytest, ruff)
 ├── pytest.ini               # pytest config (pythonpath = repo root)
 ├── AGENTS.md                # notes for AI coding agents working on this repo
 ├── data/                    # (gitignored) train_ids.bin, val_ids.bin
@@ -67,8 +67,8 @@ numpy==2.6.0
 tqdm==4.70.2
 ```
 
-Test-only dependencies are pinned separately in `requirements-dev.txt`
-(pytest), so the runtime install stays minimal.
+Dev/test dependencies (pytest, ruff) are pinned separately in
+`requirements-dev.txt`, so the runtime install stays minimal.
 
 ## Setup
 
