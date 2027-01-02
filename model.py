@@ -206,6 +206,37 @@ class DecoderBlock(nn.Module):
         return x, cache
 
 
+def _apply_repetition_penalties(
+    logits: torch.Tensor,
+    counts: torch.Tensor | None,
+    frequency_penalty: float,
+    presence_penalty: float,
+) -> torch.Tensor:
+    """Subtract repetition penalties from raw logits, before temperature/top-k.
+
+    Args:
+        logits: Unnormalized logits of shape (B, vocab_size).
+        counts: Per-token occurrence counts of shape (B, vocab_size), counting
+            only the tokens generated so far (the prompt is never penalized).
+            ``None`` disables the penalties (zero-penalty fast path).
+        frequency_penalty: Penalty subtracted per occurrence of a token, so the
+            subtraction scales with the count.
+        presence_penalty: Flat penalty subtracted from every token seen at
+            least once, regardless of how many times.
+
+    Returns:
+        Penalized logits (a new tensor when a penalty is active; ``logits``
+        itself when ``counts`` is ``None``).
+    """
+    if counts is None:
+        return logits
+    if frequency_penalty != 0.0:
+        logits = logits - frequency_penalty * counts
+    if presence_penalty != 0.0:
+        logits = logits - presence_penalty * (counts > 0).to(logits.dtype)
+    return logits
+
+
 class MiniLLM(nn.Module):
     """Decoder-only Transformer language model (MiniLLM)."""
 
@@ -339,6 +370,8 @@ class MiniLLM(nn.Module):
         temperature: float = 1.0,
         top_k: int | None = None,
         eos_token_id: int | None = None,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
     ) -> torch.Tensor:
         """Autoregressively generate new tokens given a prompt.
 
@@ -350,6 +383,15 @@ class MiniLLM(nn.Module):
                 (must be > 0).
             eos_token_id: Optional token ID that stops generation when produced
                 by all sequences in the batch.
+            frequency_penalty: Penalty subtracted per occurrence of a token from
+                the logits (anti-repetition; 0.0 disables it, negative values
+                encourage repetition).
+            presence_penalty: Flat penalty subtracted from the logits of tokens
+                generated at least once (0.0 disables it).
+
+        Both penalties count only the tokens generated so far — the prompt is
+        never penalized — and are applied to the raw logits before temperature
+        scaling and top-k filtering, so greedy decoding is affected too.
 
         Returns:
             Token indices of shape (B, T + generated_len).
@@ -366,12 +408,25 @@ class MiniLLM(nn.Module):
         self.eval()
 
         try:
+            # Repetition penalties count only the tokens generated so far (the
+            # prompt is never penalized); counts stays None on the zero-penalty
+            # fast path so the default behavior is untouched.
+            counts = None
+            if frequency_penalty != 0.0 or presence_penalty != 0.0:
+                counts = torch.zeros(
+                    (input_ids.size(0), self.config.vocab_size),
+                    device=input_ids.device,
+                )
+
             # KV cache: prefill the prompt once, then feed only the newest token
             # at each step. The list is filled/updated in place by forward().
             past_key_values: list = []
             idx_cond = input_ids[:, -self.config.max_seq_len :]
             logits, _ = self(idx_cond, past_key_values=past_key_values)
             logits = logits[:, -1, :]
+            logits = _apply_repetition_penalties(
+                logits, counts, frequency_penalty, presence_penalty
+            )
 
             for i in range(max_new_tokens):
                 if temperature == 0.0:
@@ -388,6 +443,12 @@ class MiniLLM(nn.Module):
                     probs = F.softmax(logits, dim=-1)
                     next_token = torch.multinomial(probs, num_samples=1)
 
+                # Record the sampled token so later steps can penalize it
+                if counts is not None:
+                    counts.scatter_add_(
+                        1, next_token, torch.ones_like(next_token, dtype=counts.dtype)
+                    )
+
                 # Append sampled token to sequence
                 input_ids = torch.cat((input_ids, next_token), dim=1)
 
@@ -400,6 +461,9 @@ class MiniLLM(nn.Module):
                 if i < max_new_tokens - 1:
                     logits, _ = self(next_token, past_key_values=past_key_values)
                     logits = logits[:, -1, :]
+                    logits = _apply_repetition_penalties(
+                        logits, counts, frequency_penalty, presence_penalty
+                    )
         finally:
             # Restore the caller's mode so generate() never leaves a
             # mid-training model stuck in eval()

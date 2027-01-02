@@ -90,3 +90,29 @@ class TestGenerateArgValidation:
         )
         assert result.returncode != 0
         assert "--max-new-tokens" in result.stderr
+
+
+class TestGeneratePenalties:
+    def test_penalty_flags_smoke(self, tmp_path):
+        # --frequency-penalty/--presence-penalty flow through to generate()
+        # without crashing; the continuation is still non-empty.
+        ckpt_path = _make_checkpoint(tmp_path)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "generate.py"),
+                "--checkpoint", str(ckpt_path),
+                "--tokenizer", str(TOKENIZER_PATH),
+                "--prompt", "Xin chào",
+                "--max-new-tokens", "4",
+                "--frequency-penalty", "1.5",
+                "--presence-penalty", "0.5",
+                "--device", "cpu",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=REPO_ROOT,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip(), "expected a non-empty continuation"
