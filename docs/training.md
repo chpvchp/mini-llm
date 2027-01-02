@@ -44,9 +44,11 @@ separator (the special tokens are the separators):
 ```
 
 There are no newlines between turns on purpose: the token right after an
-assistant `<|end|>` must be a trainable target (the next `<|user|>` or the final
-`<|eos|>`) so the model learns to stop. A structural newline there would be
-masked and break that signal.
+assistant `<|end|>` is never a trainable target — mid-conversation it is the
+next `<|user>`, which the model must not learn to emit — so a structural
+newline there would only add masked noise. What matters is the end: with no
+separator, the final `<|eos|>` sits directly after the last `<|end|>`, giving
+a clean "stop here" signal.
 
 **Loss mask.** Loss is computed only on assistant content, the `<|end|>` closing
 each assistant turn, and the final `<|eos|>`. Every other position is `-100`,

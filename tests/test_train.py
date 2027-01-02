@@ -1,8 +1,8 @@
 """Regression tests for train.py.
 
 Guards the checkpoint contract (issue #3: best_val + RNG persistence), the LR
-schedule, gradient accumulation (issue #5), int32 dataset handling (issue #6),
-and fail-fast argument validation.
+schedule, gradient accumulation (issue #5), the SFT step (train_step_sft),
+int32 dataset handling (issue #6), and fail-fast argument validation.
 """
 
 import subprocess
@@ -15,12 +15,14 @@ import pytest
 import torch
 
 from model import MiniLLM
+from sft_data import get_sft_batch
 from train import (
     get_batch,
     load_checkpoint,
     lr_at,
     save_checkpoint,
     train_step,
+    train_step_sft,
     validate_args,
 )
 
@@ -399,6 +401,102 @@ class TestTrainStep:
                 train_step(
                     model, optimizer, synthetic_tokens,
                     block_size=16, batch_size=4, accumulation_steps=2,
+                    grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+                )
+            )
+        assert losses[0] == losses[1]
+
+
+# ---------------------------------------------------------------------------
+# train_step_sft (SFT step: padded rows, -100-masked labels)
+# ---------------------------------------------------------------------------
+
+
+def _make_sft_tensors(n_samples=8, block_size=16, vocab_size=64, seed=0):
+    """Synthetic padded SFT tensors: random token inputs; labels are valid
+    token ids where trainable and -100 (masked) elsewhere."""
+    gen = torch.Generator().manual_seed(seed)
+    inputs = torch.randint(0, vocab_size, (n_samples, block_size), generator=gen, dtype=torch.int32)
+    labels = inputs.clone()
+    mask = torch.randint(0, 2, (n_samples, block_size), generator=gen, dtype=torch.int32).bool()
+    labels[mask] = -100
+    return inputs, labels
+
+
+class TestTrainStepSft:
+    def test_accum1_matches_manual_baseline(self, small_config, cpu_device):
+        # One micro-batch: train_step_sft must equal a hand-written SFT step
+        inputs, labels = _make_sft_tensors()
+        model, optimizer = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        mean_loss = train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=4, accumulation_steps=1,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+
+        model_ref, opt_ref = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        x, y = get_sft_batch(inputs, labels, 4, cpu_device)
+        _, loss = model_ref(x, y)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model_ref.parameters(), 1.0)
+        opt_ref.step()
+        opt_ref.zero_grad(set_to_none=True)
+
+        for p1, p2 in zip(model.parameters(), model_ref.parameters()):
+            assert torch.equal(p1, p2)
+        assert 0.0 < mean_loss < 20.0
+
+    def test_accum_n_matches_manual_average_of_micro_batches(
+        self, small_config, cpu_device
+    ):
+        # N micro-batches with loss/N, one clip + one optimizer step
+        inputs, labels = _make_sft_tensors()
+        n = 4
+        model, optimizer = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        mean_loss = train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=4, accumulation_steps=n,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+
+        model_ref, opt_ref = _make_model_optimizer(small_config)
+        torch.manual_seed(42)
+        for _ in range(n):
+            x, y = get_sft_batch(inputs, labels, 4, cpu_device)
+            _, loss = model_ref(x, y)
+            (loss / n).backward()
+        torch.nn.utils.clip_grad_norm_(model_ref.parameters(), 1.0)
+        opt_ref.step()
+        opt_ref.zero_grad(set_to_none=True)
+
+        for p1, p2 in zip(model.parameters(), model_ref.parameters()):
+            assert torch.equal(p1, p2)
+
+    def test_gradients_are_cleared_after_step(self, small_config, cpu_device):
+        inputs, labels = _make_sft_tensors()
+        model, optimizer = _make_model_optimizer(small_config)
+        train_step_sft(
+            model, optimizer, inputs, labels,
+            batch_size=2, accumulation_steps=2,
+            grad_clip=1.0, device=cpu_device, autocast_dtype=None,
+        )
+        assert all(p.grad is None for p in model.parameters())
+
+    def test_mean_loss_is_reproducible_with_same_seed(
+        self, small_config, cpu_device
+    ):
+        inputs, labels = _make_sft_tensors()
+        losses = []
+        for _ in range(2):
+            model, optimizer = _make_model_optimizer(small_config)
+            torch.manual_seed(42)
+            losses.append(
+                train_step_sft(
+                    model, optimizer, inputs, labels,
+                    batch_size=4, accumulation_steps=2,
                     grad_clip=1.0, device=cpu_device, autocast_dtype=None,
                 )
             )

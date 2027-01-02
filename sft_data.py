@@ -9,11 +9,11 @@ the separators themselves):
     <|bos|><|system|>{sys}<|end|><|user|>{u1}<|end|><|assistant|>{a1}<|end|><|eos|>
 
 Why no newlines between turns: the token immediately after an assistant
-``<|end|>`` must be a *trainable* target so the model learns what follows a
-finished reply (the next ``<|user|>`` mid-conversation, or ``<|eos|>`` at the
-end). With a structural ``\\n`` there, that token would be masked and the model
-would never learn to emit the final ``<|eos|>`` to stop. Concatenating keeps
-the mask unambiguous.
+``<|end|>`` is never a *trainable* target — mid-conversation it is the next
+``<|user|``, which the model must not learn to emit — so a structural ``\\n``
+there would only add masked noise. What matters is the end of the
+conversation: with no separator, the final ``<|eos|>`` sits directly after the
+last ``<|end|>``, giving the model a clean, direct "stop here" signal.
 
 Loss masking: loss is computed only on assistant content, the ``<|end|>`` that
 closes each assistant turn, and the final ``<|eos|>``. Every other position is
